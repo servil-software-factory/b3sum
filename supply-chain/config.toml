@@ -51,18 +51,6 @@ audit-as-crates-io = false
 criteria = "agent-safe-to-deploy"
 dev-criteria = "agent-safe-to-run"
 
-[policy.blake3-servil]
-audit-as-crates-io = false
-criteria = "agent-safe-to-deploy"
-
-[policy.blake3-servil-core]
-audit-as-crates-io = false
-criteria = "agent-safe-to-deploy"
-
-[policy.blake3-servil-version]
-audit-as-crates-io = false
-criteria = "agent-safe-to-deploy"
-
 [[exemptions.libc]]
 version = "0.2.191"
 criteria = "agent-safe-to-deploy"
