@@ -12,24 +12,27 @@ dependencies = [
 
 [[package]]
 name = "blake3-servil"
-version = "0.11.0+dev"
-source = "git+https://github.com/servil-software-factory/BLAKE3?rev=d332acb52bd38ed2f758087efca2e5d520db7c2d#d332acb52bd38ed2f758087efca2e5d520db7c2d"
+version = "0.12.0+45a23f074c045ba970b00cd1a96d568fee8f7138"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "90bac5c9fee8e6cf821d316c5e0436329a21d96fe8fd4534291595531a49d7df"
 dependencies = [
  "blake3-servil-core",
 ]
 
 [[package]]
 name = "blake3-servil-core"
-version = "0.11.0+dev"
-source = "git+https://github.com/servil-software-factory/BLAKE3?rev=d332acb52bd38ed2f758087efca2e5d520db7c2d#d332acb52bd38ed2f758087efca2e5d520db7c2d"
+version = "0.12.0+45a23f074c045ba970b00cd1a96d568fee8f7138"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9907e8df108e44ac0d6ea7ec9a8c487a1f6d136c72d49bfb1e952bba9eaed4ba"
 dependencies = [
  "blake3-servil-version",
 ]
 
 [[package]]
 name = "blake3-servil-version"
-version = "0.11.0+dev"
-source = "git+https://github.com/servil-software-factory/BLAKE3?rev=d332acb52bd38ed2f758087efca2e5d520db7c2d#d332acb52bd38ed2f758087efca2e5d520db7c2d"
+version = "0.12.0+45a23f074c045ba970b00cd1a96d568fee8f7138"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3360fcf56b8c8707d84d4e52f68f1058a047ba82ddadc2b00290de4febc5b370"
 
 [[package]]
 name = "libc"

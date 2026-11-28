@@ -16,4 +16,20 @@ safe to compile and run in development, test, or build environments.
 Does not imply built-in safe-to-run, so downstream importers opt in explicitly via criteria-map.
 """
 
-[audits]
+[[audits.blake3-servil]]
+who = "John Servil <john@servil.dev>"
+criteria = "agent-safe-to-deploy"
+version = "0.12.0+45a23f074c045ba970b00cd1a96d568fee8f7138"
+notes = "First-party Servil Software Factory release v0.12.0+45a23f074c045ba970b00cd1a96d568fee8f7138: 4 independent pre-release delta audits (0 Critical/High), 21/21 long-proofs, zero third-party runtime deps, reproducible crates.io build."
+
+[[audits.blake3-servil-core]]
+who = "John Servil <john@servil.dev>"
+criteria = "agent-safe-to-deploy"
+version = "0.12.0+45a23f074c045ba970b00cd1a96d568fee8f7138"
+notes = "First-party Servil Software Factory release v0.12.0+45a23f074c045ba970b00cd1a96d568fee8f7138: 4 independent pre-release delta audits (0 Critical/High), 21/21 long-proofs, zero third-party runtime deps, reproducible crates.io build."
+
+[[audits.blake3-servil-version]]
+who = "John Servil <john@servil.dev>"
+criteria = "agent-safe-to-deploy"
+version = "0.12.0+45a23f074c045ba970b00cd1a96d568fee8f7138"
+notes = "First-party Servil Software Factory release v0.12.0+45a23f074c045ba970b00cd1a96d568fee8f7138: build-version metadata crate, zero runtime deps, reproducible crates.io build."
