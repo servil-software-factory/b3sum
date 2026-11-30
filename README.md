@@ -4,7 +4,7 @@ A command-line tool that prints [BLAKE3](https://blake3.io) hashes of files or
 standard input, like `sha256sum` or `md5sum`. This is `blake3-servil`'s
 `b3sum` (built on [blake3-servil](https://github.com/servil-software-factory/BLAKE3)).
 
-<img src="docs/images/b3sum-epyc-1000-files.svg" alt="Hashing a tree of 1000 files on an AMD EPYC 9255: b3sum on every core and on one thread, beside sha1sum, sha256sum and md5sum, in GB/s" width="720">
+<img src="docs/images/b3sum-epyc-1000-files.svg" alt="Hashing a tree of 1000 files on an AMD EPYC 9255: b3sums 0.12.0 on every core and on one thread, beside sha1sum, sha256sum and md5sum, in GB/s (2026-11-30)" width="720">
 
 # Installation
 
