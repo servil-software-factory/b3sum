@@ -122,19 +122,27 @@ class Release:
         """`commit`: the version commit where the caller has it (a
         candidate whose tag is not made yet); else the tag's, in `repo`
         (this checkout's repository unless another is named)."""
-        self.tag, self.repo, self.version = tag, repo or ROOT, tag[1:]
-        # Numbers as Cargo writes them: no zero before another digit.
-        named = re.fullmatch(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\+([0-9a-f]{40})", tag)
+        self.tag, self.repo = tag, repo or ROOT
+        # Accept both digest-bound tags (`vX.Y.Z+blake3-<64-hex>`, required by
+        # the org's `git-bolt-digest-bound-tags` ruleset) and legacy SHA-1 tags
+        # (`vX.Y.Z+<40-hex-parent>`).
+        named = re.fullmatch(r"v((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\+(?:(blake3-[0-9a-f]{64})|([0-9a-f]{40}))", tag)
         if not named:
-            raise NotARelease(f"{tag} is no release tag (vX.Y.Z+<the code commit's 40 hex digits>)")
+            raise NotARelease(f"{tag} is no release tag (vX.Y.Z+blake3-<64 hex> or vX.Y.Z+<40 hex>)")
+        base_ver, b3_pin, legacy_parent = named.group(1), named.group(2), named.group(3)
         if commit is None:
             commit = self.found(tag + "^{commit}")
             if commit is None:
                 raise NotARelease(f"this clone has no tag {tag}: fetch it (git fetch origin tag {tag})")
         self.commit = commit
-        if self.found(commit + "^") != named.group(1):
-            raise NotARelease(f"{tag} names commit {commit}, whose parent is not {named.group(1)}: not a version commit")
-        more = self.stamp_problems(named.group(1))
+        parent = self.found(commit + "^")
+        if legacy_parent is not None and parent != legacy_parent:
+            raise NotARelease(f"{tag} names commit {commit}, whose parent is not {legacy_parent}: not a version commit")
+        if parent is None:
+            raise NotARelease(f"{tag} names commit {commit}, which has no parent: not a version commit")
+        self.b3_pin = b3_pin
+        self.version = f"{base_ver}+{parent}"
+        more = self.stamp_problems(parent)
         if more:
             raise NotARelease(f"{tag} names commit {commit}, which is not its parent with the version written in: {more[0]}"
                               + (f" (and {len(more) - 1} more)" if len(more) > 1 else "") + ": not a version commit")
@@ -440,7 +448,7 @@ def problems(name, data, release):
     # b3sum as tools/b3sum-release.sh names it, for some machine: a file of
     # another name beside it (b3sum-...-x86_64-unknown-linux-gnu.b3) is
     # not taken for the program.
-    if re.fullmatch(re.escape(f"b3sum-{release.tag}-") + r"[A-Za-z0-9_-]+", name):
+    if re.fullmatch(re.escape(f"b3sum-v{release.version}-") + r"[A-Za-z0-9_-]+", name):
         return program_problems(data, release)
     return ["an artifact of a kind this check does not know (a b3sum program, a .crate)"]
 
@@ -448,7 +456,7 @@ def problems(name, data, release):
 def expected(release):
     """The file names a release has, as tools/b3sum-release.sh and Cargo
     name them: b3sum for each target machine, and the b3sums crate."""
-    programs = [f"b3sum-{release.tag}-{target}" for target in B3SUM_TARGETS]
+    programs = [f"b3sum-v{release.version}-{target}" for target in B3SUM_TARGETS]
     return programs + [f"{release.crate(folder)}-{release.version}.crate" for folder in CRATE_DIRS]
 
 
@@ -633,7 +641,7 @@ def rebuilt_problems(name, data, rebuilt, named=None, release=None):
         if non_plain:
             return [f"{builder} holds what is no plain file ({non_plain[0]}): every rebuilt file is a plain file"]
         if release is not None:
-            own_program = f"b3sum-{release.tag}-{target}"
+            own_program = f"b3sum-v{release.version}-{target}"
             allowed = {own_program, *crate_names}
             allowed |= {n + suffix for n in allowed for suffix in DIGEST_SUFFIXES}
             extra = [e for e in entries if e not in allowed]

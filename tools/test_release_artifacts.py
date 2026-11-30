@@ -839,7 +839,7 @@ class CommandLine(Repository):
 
     def test_a_tag_that_is_no_releases_stops_saying_so(self):
         code, _ = self.run_main("v0.3.0", "some-file")
-        self.assertEqual(code, "release_artifacts: v0.3.0 is no release tag (vX.Y.Z+<the code commit's 40 hex digits>)")
+        self.assertEqual(code, "release_artifacts: v0.3.0 is no release tag (vX.Y.Z+blake3-<64 hex> or vX.Y.Z+<40 hex>)")
 
     def test_the_token_goes_to_githubs_api_and_nowhere_else(self):
         """The address was searched for the API's name: a path or a longer
@@ -890,12 +890,20 @@ class CommandLine(Repository):
     def test_a_tag_with_a_zero_before_a_digit_is_no_release_tag(self):
         tag = "v01.0.0+" + "a" * 40
         code, _ = self.run_main(tag, "some-file")
-        self.assertEqual(code, f"release_artifacts: {tag} is no release tag (vX.Y.Z+<the code commit's 40 hex digits>)")
+        self.assertEqual(code, f"release_artifacts: {tag} is no release tag (vX.Y.Z+blake3-<64 hex> or vX.Y.Z+<40 hex>)")
 
     def test_a_tag_whose_version_is_in_another_scripts_digits_is_no_release_tag(self):
         tag = "v\u0660.\u0663.\u0660+" + "a" * 40
         code, _ = self.run_main(tag, "some-file")
-        self.assertEqual(code, f"release_artifacts: {tag} is no release tag (vX.Y.Z+<the code commit's 40 hex digits>)")
+        self.assertEqual(code, f"release_artifacts: {tag} is no release tag (vX.Y.Z+blake3-<64 hex> or vX.Y.Z+<40 hex>)")
+
+    def test_digest_bound_tag_is_accepted_on_version_commit(self):
+        base_ver = self.tag[1:].split("+")[0]
+        b3_tag = f"v{base_ver}+blake3-" + "a" * 64
+        rel = ra.Release(b3_tag, repo=self.repo, commit=self.commit)
+        self.assertEqual(rel.tag, b3_tag)
+        self.assertEqual(rel.version, self.tag[1:])
+        self.assertEqual(rel.commit, self.commit)
 
 
 class Image(unittest.TestCase):

@@ -10,15 +10,13 @@ standard input, like `sha256sum` or `md5sum`. This is `blake3-servil`'s
 
 ## Prebuilt Linux binaries
 
-> **Standalone repo status:** `servil-software-factory/b3sum` was recently split
-> out of `servil-software-factory/BLAKE3` and does not yet have a standalone tag
-> or GitHub release here; existing `b3sums` releases on crates.io and earlier
-> release binaries (`0.9.0`–`0.11.0`) were published from the monorepo.
-
-Once tagged here, download `b3sum-VERSION-x86_64-unknown-linux-gnu` or
+Download `b3sum-VERSION-x86_64-unknown-linux-gnu` or
 `b3sum-VERSION-aarch64-unknown-linux-gnu` and its `.sha256` and `.b3` digest
 files from the
-[releases page](https://github.com/servil-software-factory/b3sum/releases).
+[releases page](https://github.com/servil-software-factory/b3sum/releases)
+(earlier releases `0.9.0`–`0.11.0` were published from the `BLAKE3` monorepo;
+`0.12.0` onward are tagged here with `git-bolt` digest-bound tags
+`vX.Y.Z+blake3-<64-hex>`).
 These binaries are statically linked, so they start faster when invoked many
 times (for example, once per file). Check the digest, make the binary executable,
 and move it to a directory on your `PATH` as `b3sum`:
