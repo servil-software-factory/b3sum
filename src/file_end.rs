@@ -188,30 +188,28 @@ pub(crate) fn write_fatal_best_effort(msg: &[u8]) {
             // never blocks and is async-signal-safe.
             let _ = unsafe { libc::send(2, msg.as_ptr().cast(), msg.len(), flags) };
         }
-        libc::S_IFIFO => {
-            #[cfg(target_os = "linux")]
-            {
-                const PROC_STDERR: &[u8] = b"/proc/self/fd/2\0";
+        #[cfg(target_os = "linux")]
+        libc::S_IFIFO | libc::S_IFCHR => {
+            let write_via_proc_stderr = |extra_flags: libc::c_int| {
                 // Sound: NUL-terminated static path on a verified-writable
-                // pipe/FIFO (no seek offset, no `TOSTOP`/`SIGTTOU`); `open`,
-                // `write`, `close` are async-signal-safe and `O_NONBLOCK` lives
-                // on the new open file description without mutating fd 2 flags.
-                let nb_fd = unsafe { libc::open(PROC_STDERR.as_ptr().cast(), libc::O_WRONLY | libc::O_NONBLOCK | libc::O_CLOEXEC) };
-                if nb_fd >= 0 {
-                    let _ = unsafe { libc::write(nb_fd, msg.as_ptr().cast(), msg.len()) };
-                    let _ = unsafe { libc::close(nb_fd) };
+                // pipe/FIFO or terminal; `open`, `write`, `close` are
+                // async-signal-safe and `O_NONBLOCK` lives on the new open
+                // file description without mutating fd 2 flags.
+                unsafe {
+                    let nb_fd = libc::open(c"/proc/self/fd/2".as_ptr(), libc::O_WRONLY | libc::O_NONBLOCK | libc::O_CLOEXEC | extra_flags);
+                    if nb_fd >= 0 {
+                        let _ = libc::write(nb_fd, msg.as_ptr().cast(), msg.len());
+                        let _ = libc::close(nb_fd);
+                    }
                 }
-            }
-        }
-        libc::S_IFCHR => {
-            #[cfg(target_os = "linux")]
-            {
-                const PROC_STDERR: &[u8] = b"/proc/self/fd/2\0";
-                // Sound: `sigemptyset`, `sigaddset`, `sigprocmask`, `open`,
-                // `write`, and `close` are async-signal-safe; blocking
-                // `SIGTTOU` prevents background jobs with `TOSTOP` from
-                // stopping during teardown, and `O_NONBLOCK` prevents blocking
-                // on a flow-stopped terminal.
+            };
+            if mode_type == libc::S_IFIFO {
+                write_via_proc_stderr(0);
+            } else {
+                // Sound: `sigemptyset`, `sigaddset`, and `sigprocmask` are
+                // async-signal-safe; blocking `SIGTTOU` prevents background
+                // jobs with `TOSTOP` from stopping during teardown, and
+                // `O_NONBLOCK` prevents blocking on a flow-stopped terminal.
                 unsafe {
                     let mut mask = core::mem::MaybeUninit::<libc::sigset_t>::uninit();
                     let mut prev = core::mem::MaybeUninit::<libc::sigset_t>::uninit();
@@ -219,11 +217,7 @@ pub(crate) fn write_fatal_best_effort(msg: &[u8]) {
                         && libc::sigaddset(mask.as_mut_ptr(), libc::SIGTTOU) == 0
                         && libc::sigprocmask(libc::SIG_BLOCK, mask.as_ptr(), prev.as_mut_ptr()) == 0;
                     if masked {
-                        let nb_fd = libc::open(PROC_STDERR.as_ptr().cast(), libc::O_WRONLY | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC);
-                        if nb_fd >= 0 {
-                            let _ = libc::write(nb_fd, msg.as_ptr().cast(), msg.len());
-                            let _ = libc::close(nb_fd);
-                        }
+                        write_via_proc_stderr(libc::O_NOCTTY);
                         let _ = libc::sigprocmask(libc::SIG_SETMASK, prev.as_ptr(), core::ptr::null_mut());
                     }
                 }
@@ -237,22 +231,11 @@ pub(crate) fn write_fatal_best_effort(msg: &[u8]) {
 /// allocation, no `stderr` mutex) and emit it via [`write_fatal_best_effort`].
 #[cfg(target_os = "linux")]
 pub(crate) fn write_fatal_fmt(args: core::fmt::Arguments<'_>) {
-    struct StackBuf {
-        buf: [u8; 256],
-        len: usize,
-    }
-    impl core::fmt::Write for StackBuf {
-        fn write_str(&mut self, s: &str) -> core::fmt::Result {
-            let room = self.buf.len() - self.len;
-            let take = s.len().min(room);
-            self.buf[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
-            self.len += take;
-            Ok(())
-        }
-    }
-    let mut out = StackBuf { buf: [0u8; 256], len: 0 };
-    let _ = core::fmt::Write::write_fmt(&mut out, args);
-    write_fatal_best_effort(&out.buf[..out.len]);
+    let mut buf = [0u8; 256];
+    let mut rem = &mut buf[..];
+    let _ = io::Write::write_fmt(&mut rem, args);
+    let rem_len = rem.len();
+    write_fatal_best_effort(&buf[..buf.len() - rem_len]);
 }
 
 #[cfg(test)]
@@ -692,17 +675,17 @@ pub(crate) fn set_fd_offset(fd: BorrowedFd<'_>, offset: u64) -> io::Result<()> {
     Ok(())
 }
 
-/// Read from a borrowed Unix descriptor at `*offset` via `pread`, advancing
-/// `*offset` without modifying the open file description's shared cursor.
-pub(crate) fn pread_at(fd: BorrowedFd<'_>, offset: &mut u64, buf: &mut [u8]) -> io::Result<usize> {
-    if buf.is_empty() {
-        return Ok(0);
-    }
-    let off = libc::off_t::try_from(*offset).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "pread offset exceeds off_t"))?;
+/// Single-syscall `pread` retrying `EINTR`, checking `off_t` bounds and kernel
+/// return length. Callers supply the buffer-validity invariant.
+///
+/// # Safety
+/// `dst` must point to `len` exclusively writable bytes for the duration of the call.
+#[inline]
+pub(crate) unsafe fn pread_retry(fd: RawFd, dst: *mut u8, len: usize, offset: u64) -> io::Result<usize> {
+    let off = libc::off_t::try_from(offset).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "pread offset exceeds off_t"))?;
     loop {
-        // Sound: `fd` is borrowed live for this call, and `buf` is a live
-        // exclusive mutable slice for the kernel to fill.
-        let rc = unsafe { libc::pread(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), off) };
+        // Sound: caller guarantees `dst..dst+len` is exclusively writable for this call.
+        let rc = unsafe { libc::pread(fd, dst.cast(), len, off) };
         if rc < 0 {
             let e = io::Error::last_os_error();
             if e.kind() == io::ErrorKind::Interrupted {
@@ -711,10 +694,21 @@ pub(crate) fn pread_at(fd: BorrowedFd<'_>, offset: &mut u64, buf: &mut [u8]) -> 
             return Err(e);
         }
         let n = rc as usize;
-        assert!(n <= buf.len(), "kernel pread did not exceed requested length");
-        *offset = offset.checked_add(n as u64).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "pread offset overflow"))?;
+        assert!(n <= len, "kernel pread did not exceed requested length");
         return Ok(n);
     }
+}
+
+/// Read from a borrowed Unix descriptor at `*offset` via `pread`, advancing
+/// `*offset` without modifying the open file description's shared cursor.
+pub(crate) fn pread_at(fd: BorrowedFd<'_>, offset: &mut u64, buf: &mut [u8]) -> io::Result<usize> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    // Sound: `fd` is borrowed live and `buf` is a live exclusive mutable slice.
+    let n = unsafe { pread_retry(fd.as_raw_fd(), buf.as_mut_ptr(), buf.len(), *offset) }?;
+    *offset = offset.checked_add(n as u64).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "pread offset overflow"))?;
+    Ok(n)
 }
 
 /// A lifetime-bound `Read` adapter that reads sequentially from a fixed
@@ -743,14 +737,40 @@ impl Read for PreadReader<'_> {
 pub(crate) fn finish_hash_streaming_from_prefix(mode: blake3::Mode<'_>, prefix: &[u8], file: &mut File, sequential: bool) -> io::Result<HashRead> {
     let mut hasher = blake3::convenience::Hasher::new(mode, None);
     crate::update(&mut hasher, prefix);
-    if sequential {
-        let extra = crate::update_from_counted(&mut hasher, file)?;
-        Ok(HashRead { hash: hasher.finalize(), bytes_hashed: prefix.len() as u64 + extra, cursor_moved: true })
+    let extra = if sequential {
+        crate::update_from_counted(&mut hasher, file)?
     } else {
         let mut reader = PreadReader::new(file.as_fd(), prefix.len() as u64);
-        let extra = crate::update_from_counted(&mut hasher, &mut reader)?;
-        Ok(HashRead { hash: hasher.finalize(), bytes_hashed: prefix.len() as u64 + extra, cursor_moved: false })
+        crate::update_from_counted(&mut hasher, &mut reader)?
+    };
+    Ok(HashRead { hash: hasher.finalize(), bytes_hashed: prefix.len() as u64 + extra, cursor_moved: sequential })
+}
+
+/// Shared post-read finish for small capped reads: hash in-memory at EOF, or
+/// promote to incremental streaming from the prefix when capped.
+fn finish_capped(mode: blake3::Mode<'_>, file: &mut File, buf: &[u8], reached_eof: bool, sequential: bool) -> io::Result<HashRead> {
+    if reached_eof {
+        Ok(HashRead { hash: crate::hash_slice_32(mode, buf), bytes_hashed: buf.len() as u64, cursor_moved: sequential })
+    } else {
+        finish_hash_streaming_from_prefix(mode, buf, file, sequential)
     }
+}
+
+/// Read `file` sequentially up to `SMALL_MEM_CAP` (seeded with `initial_cap`)
+/// and hash either in memory or by promoting to streaming.
+pub(crate) fn hash_small_sequential(mode: blake3::Mode<'_>, file: &mut File, initial_cap: usize) -> io::Result<HashRead> {
+    let mut buf = Vec::with_capacity(initial_cap);
+    let reached_eof = read_sequential_capped(file, &mut buf, crate::SMALL_MEM_CAP)?;
+    finish_capped(mode, file, &buf, reached_eof, true)
+}
+
+/// Finish reading and hashing `file` from the initialized prefix already in
+/// `buf` via `pread` (falling back to sequential `read` on `ESPIPE` when
+/// `buf` is empty), promoting to streaming past `SMALL_MEM_CAP`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn finish_positioned_hash(mode: blake3::Mode<'_>, file: &mut File, buf: &mut Vec<u8>) -> io::Result<HashRead> {
+    let (reached_eof, sequential) = pread_rest_capped(file, buf, crate::SMALL_MEM_CAP)?;
+    finish_capped(mode, file, buf, reached_eof, sequential)
 }
 
 #[cfg(test)]

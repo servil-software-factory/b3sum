@@ -195,6 +195,16 @@ where
             let reject_val = |flag: &str, inline: &Option<OsString>| -> Result<(), String> {
                 if inline.is_some() { Err(format!("unexpected value for '{flag}'")) } else { Ok(()) }
             };
+            let set_flag = |flag: &str, inline: &Option<OsString>, seen: &mut bool| -> Result<(), String> {
+                reject_val(flag, inline)?;
+                reject_duplicate(flag, *seen)?;
+                *seen = true;
+                Ok(())
+            };
+            let mut take_once = |flag: &str, already: bool, inline: Option<OsString>| -> Result<OsString, String> {
+                reject_duplicate(flag, already)?;
+                take_flag_val(flag, inline, &mut it)
+            };
 
             match name.as_str() {
                 "--help" => {
@@ -205,64 +215,31 @@ where
                     reject_val("--version", &inline_val)?;
                     return Ok(ParseOutcome::Version);
                 }
-                "--keyed" => {
-                    reject_val("--keyed", &inline_val)?;
-                    reject_duplicate("--keyed", keyed)?;
-                    keyed = true;
-                }
+                "--keyed" => set_flag("--keyed", &inline_val, &mut keyed)?,
+                "--no-mmap" => set_flag("--no-mmap", &inline_val, &mut no_mmap)?,
+                "--no-names" => set_flag("--no-names", &inline_val, &mut no_names)?,
+                "--raw" => set_flag("--raw", &inline_val, &mut raw)?,
+                "--tag" => set_flag("--tag", &inline_val, &mut tag)?,
+                "--check" => set_flag("--check", &inline_val, &mut check)?,
+                "--quiet" => set_flag("--quiet", &inline_val, &mut quiet)?,
                 "--derive-key" => {
-                    reject_duplicate("--derive-key", derive_key.is_some())?;
-                    let v = take_flag_val("--derive-key", inline_val, &mut it)?;
+                    let v = take_once("--derive-key", derive_key.is_some(), inline_val)?;
                     derive_key = Some(require_utf8("--derive-key", &v)?);
                 }
                 "--length" => {
-                    reject_duplicate("--length", length.is_some())?;
-                    let v = take_flag_val("--length", inline_val, &mut it)?;
+                    let v = take_once("--length", length.is_some(), inline_val)?;
                     length = Some(parse_u64("--length", &v)?);
                 }
                 "--seek" => {
-                    reject_duplicate("--seek", seek.is_some())?;
-                    let v = take_flag_val("--seek", inline_val, &mut it)?;
+                    let v = take_once("--seek", seek.is_some(), inline_val)?;
                     seek = Some(parse_u64("--seek", &v)?);
                 }
                 "--num-threads" => {
-                    reject_duplicate("--num-threads", num_threads.is_some())?;
-                    let v = take_flag_val("--num-threads", inline_val, &mut it)?;
+                    let v = take_once("--num-threads", num_threads.is_some(), inline_val)?;
                     num_threads = Some(parse_nonzero_usize("--num-threads", &v)?);
                 }
-                "--no-mmap" => {
-                    reject_val("--no-mmap", &inline_val)?;
-                    reject_duplicate("--no-mmap", no_mmap)?;
-                    no_mmap = true;
-                }
-                "--no-names" => {
-                    reject_val("--no-names", &inline_val)?;
-                    reject_duplicate("--no-names", no_names)?;
-                    no_names = true;
-                }
-                "--raw" => {
-                    reject_val("--raw", &inline_val)?;
-                    reject_duplicate("--raw", raw)?;
-                    raw = true;
-                }
-                "--tag" => {
-                    reject_val("--tag", &inline_val)?;
-                    reject_duplicate("--tag", tag)?;
-                    tag = true;
-                }
-                "--check" => {
-                    reject_val("--check", &inline_val)?;
-                    reject_duplicate("--check", check)?;
-                    check = true;
-                }
-                "--quiet" => {
-                    reject_val("--quiet", &inline_val)?;
-                    reject_duplicate("--quiet", quiet)?;
-                    quiet = true;
-                }
                 "--outboard" => {
-                    reject_duplicate("--outboard", outboard.is_some())?;
-                    let v = take_flag_val("--outboard", inline_val, &mut it)?;
+                    let v = take_once("--outboard", outboard.is_some(), inline_val)?;
                     if v.is_empty() {
                         return Err("a value is required for '--outboard <DIR>' but none was supplied".to_owned());
                     }

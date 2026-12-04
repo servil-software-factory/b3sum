@@ -94,6 +94,17 @@ impl Failure {
             Failure::Err(_) => 3,
         }
     }
+
+    /// Classify a direct-read failure for callers: `Ok(false)` = `Unavailable`
+    /// (may fall through to mmap), `Ok(true)` = `Changed` (must stream without
+    /// mmap), `Err(e)` = real I/O error.
+    pub(crate) fn changed(self) -> std::io::Result<bool> {
+        match self {
+            Failure::Unavailable => Ok(false),
+            Failure::Changed => Ok(true),
+            Failure::Err(e) => Err(e),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -174,25 +185,20 @@ pub(crate) fn read<T: Send>(
                 return;
             }
             let want = PIECE.min(len - i * PIECE);
-            let got = loop {
-                // Sound: the buffer holds PIECE writable bytes. A piece
-                // starts on a multiple of PIECE, so of the drive's blocks.
-                let rc = unsafe { libc::pread(file.as_raw_fd(), buffer.as_mut_ptr().cast(), PIECE, (i * PIECE) as libc::off_t) };
-                if rc == -1 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                    continue;
+            // Sound: the buffer holds PIECE exclusively writable bytes; a piece
+            // starts on a multiple of PIECE, so of the drive's blocks.
+            let got = match unsafe { crate::file_end::pread_retry(file.as_raw_fd(), buffer.as_mut_ptr(), PIECE, (i * PIECE) as u64) } {
+                Ok(n) => n,
+                Err(err) => {
+                    if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) {
+                        record_failure(Failure::Unavailable);
+                    } else {
+                        record_failure(Failure::Err(err));
+                    }
+                    return;
                 }
-                break rc;
             };
-            if got < 0 {
-                let err = std::io::Error::last_os_error();
-                if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) {
-                    record_failure(Failure::Unavailable);
-                } else {
-                    record_failure(Failure::Err(err));
-                }
-                return;
-            }
-            if got != want as isize {
+            if got != want {
                 record_failure(Failure::Changed);
                 return;
             }
@@ -229,19 +235,11 @@ pub(crate) fn read<T: Send>(
     // caller opened it: a direct read starts on a block, and `len` need
     // not.
     let mut byte = 0u8;
-    loop {
-        // Sound: one writable byte.
-        let more = unsafe { libc::pread(opened.as_raw_fd(), (&raw mut byte).cast(), 1, len as libc::off_t) };
-        if more == -1 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-            continue;
-        }
-        return if more == 0 {
-            Ok(())
-        } else if more > 0 {
-            Err(Failure::Changed)
-        } else {
-            Err(Failure::Err(std::io::Error::last_os_error()))
-        };
+    // Sound: `&raw mut byte` points to one exclusively writable byte.
+    match unsafe { crate::file_end::pread_retry(opened.as_raw_fd(), &raw mut byte, 1, len as u64) } {
+        Ok(0) => Ok(()),
+        Ok(_) => Err(Failure::Changed),
+        Err(e) => Err(Failure::Err(e)),
     }
 }
 

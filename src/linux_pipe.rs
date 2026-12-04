@@ -54,23 +54,29 @@ pub(crate) fn applies_to_paths(args: &Args, paths: &[PathBuf], stdin_ctx: &Stdin
     args.is_standard_32() && paths.len() > 1 && paths.iter().all(|p| stdin_ctx.classify(p) == InputRole::Path)
 }
 
-pub(crate) fn hash_single_cold_large_file_1t(args: &Args, file: &File, hint_size: u64) -> Option<io::Result<(blake3::Hash, u64)>> {
-    if !args.is_standard_32() {
-        return None;
-    }
-    let mut ring = Uring::acquire(RING_ENTRIES).ok()?;
-    crate::init_pool_once(1);
-    let mut pipe = Pipeline::<usize, ()>::new(args.mode, Limits { messages: 2, rooms: LARGE_WINDOW });
-    let mut deferred_cqes = VecDeque::new();
-    let mut msg = block_on(pipe.message(0, Some(hint_size)));
-    let (res, committed_any) = stream_fd_into_rooms(&mut ring, &mut deferred_cqes, &mut pipe, &mut msg, file.as_raw_fd(), hint_size);
-    let out = match res {
+enum RingStream {
+    Hashed(blake3::Hash, u64),
+    Fallback { disable_ring: bool },
+    Err(io::Error),
+}
+
+fn stream_through_pipe(
+    ring: &mut Uring,
+    deferred_cqes: &mut VecDeque<IoUringCqe>,
+    pipe: &mut Pipeline<usize, ()>,
+    tag: usize,
+    fd: RawFd,
+    hint_size: u64,
+) -> RingStream {
+    let mut msg = block_on(pipe.message(tag, Some(hint_size)));
+    let (res, committed_any) = stream_fd_into_rooms(ring, deferred_cqes, pipe, &mut msg, fd, hint_size);
+    match res {
         Ok(committed_bytes) => {
             pipe.end(msg);
             loop {
                 if let Some(ev) = pipe.next_event() {
                     match ev {
-                        Event::Hashed { hash, .. } => break Some(Ok((hash, committed_bytes))),
+                        Event::Hashed { hash, .. } => return RingStream::Hashed(hash, committed_bytes),
                         _ => unreachable!(),
                     }
                 }
@@ -82,8 +88,27 @@ pub(crate) fn hash_single_cold_large_file_1t(args: &Args, file: &File, hint_size
             while pipe.next_event().is_none() {
                 block_on(pipe.ready());
             }
-            if !committed_any && matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ESPIPE)) { None } else { Some(Err(e)) }
+            if !committed_any && matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ESPIPE)) {
+                RingStream::Fallback { disable_ring: matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) }
+            } else {
+                RingStream::Err(e)
+            }
         }
+    }
+}
+
+pub(crate) fn hash_single_cold_large_file_1t(args: &Args, file: &File, hint_size: u64) -> Option<io::Result<(blake3::Hash, u64)>> {
+    if !args.is_standard_32() {
+        return None;
+    }
+    let mut ring = Uring::acquire(RING_ENTRIES).ok()?;
+    crate::init_pool_once(1);
+    let mut pipe = Pipeline::<usize, ()>::new(args.mode, Limits { messages: 2, rooms: LARGE_WINDOW });
+    let mut deferred_cqes = VecDeque::new();
+    let out = match stream_through_pipe(&mut ring, &mut deferred_cqes, &mut pipe, 0, file.as_raw_fd(), hint_size) {
+        RingStream::Hashed(hash, bytes) => Some(Ok((hash, bytes))),
+        RingStream::Fallback { .. } => None,
+        RingStream::Err(e) => Some(Err(e)),
     };
     ring.release();
     out
@@ -182,19 +207,11 @@ enum WindowSlot {
 fn pread_fill_rest(fd: RawFd, mut dst: &mut [u8], mut offset: u64) -> io::Result<usize> {
     let mut total = 0usize;
     while !dst.is_empty() {
-        // Sound: the read is into `dst`, a slice this function holds alone.
-        let rc = unsafe { libc::pread(fd, dst.as_mut_ptr().cast(), dst.len(), offset as libc::off_t) };
-        if rc == 0 {
+        // Sound: `dst` is a live exclusive mutable slice held solely by this call.
+        let n = unsafe { file_end::pread_retry(fd, dst.as_mut_ptr(), dst.len(), offset) }?;
+        if n == 0 {
             break;
         }
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
-        let n = rc as usize;
         total += n;
         offset += n as u64;
         dst = &mut dst[n..];
@@ -233,9 +250,8 @@ fn stream_fd_into_rooms(
     let mut eof_seq: Option<u64> = None;
     let mut first_err: Option<io::Error> = None;
     let mut committed_bytes: u64 = 0;
-    let mut committed_any = false;
 
-    loop {
+    let res = loop {
         while first_err.is_none()
             && eof_seq.is_none()
             && next_issue_seq <= max_issue_seq
@@ -303,9 +319,7 @@ fn stream_fd_into_rooms(
                     in_flight_uring.set(in_flight_uring.get() + 1);
                     continue;
                 }
-                if first_err.is_none() {
-                    first_err = Some(io::Error::from_raw_os_error(errno));
-                }
+                first_err.get_or_insert_with(|| io::Error::from_raw_os_error(errno));
                 drop(room);
                 continue;
             }
@@ -316,35 +330,30 @@ fn stream_fd_into_rooms(
                 drop(room);
                 eof_seq = Some(eof_seq.map_or(seq, |e| e.min(seq)));
                 window[idx] = Some(WindowSlot::Eof);
-            } else if n < ROOM_LEN {
-                let extra = match pread_fill_rest(fd, &mut room.bytes_mut()[n..ROOM_LEN], seq * (ROOM_LEN as u64) + (n as u64)) {
-                    Ok(k) => k,
+                continue;
+            }
+            let total = if n < ROOM_LEN {
+                match pread_fill_rest(fd, &mut room.bytes_mut()[n..ROOM_LEN], seq * (ROOM_LEN as u64) + (n as u64)) {
+                    Ok(k) => n + k,
                     Err(e) => {
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
+                        first_err.get_or_insert(e);
                         drop(room);
                         continue;
                     }
-                };
-                let total = n + extra;
-                if total < ROOM_LEN {
-                    eof_seq = Some(eof_seq.map_or(seq, |e| e.min(seq)));
-                } else if seq >= max_issue_seq {
-                    max_issue_seq = seq + 2;
                 }
-                window[idx] = Some(WindowSlot::Ready(room, total));
             } else {
-                if seq >= max_issue_seq {
-                    max_issue_seq = seq + 2;
-                }
-                window[idx] = Some(WindowSlot::Ready(room, ROOM_LEN));
+                ROOM_LEN
+            };
+            if total < ROOM_LEN {
+                eof_seq = Some(eof_seq.map_or(seq, |e| e.min(seq)));
+            } else if seq >= max_issue_seq {
+                max_issue_seq = seq + 2;
             }
+            window[idx] = Some(WindowSlot::Ready(room, total));
         }
 
         if let Some(e) = first_err {
-            wait_out_large_reads(ring, deferred_small_cqes, &mut window, &in_flight_uring);
-            return (Err(e), committed_any);
+            break Err(e);
         }
 
         let mut finished = false;
@@ -355,22 +364,14 @@ fn stream_fd_into_rooms(
                     finished = true;
                     break;
                 }
-                Some(WindowSlot::Ready(mut room, len)) if len < ROOM_LEN => {
-                    if len > 0 {
-                        pipe.commit(msg, &mut room, len);
-                        committed_bytes += len as u64;
-                        committed_any = true;
-                    }
-                    drop(room);
-                    finished = true;
-                    break;
-                }
                 Some(WindowSlot::Ready(mut room, len)) => {
-                    assert_eq!(len, ROOM_LEN, "full ready window slot must carry ROOM_LEN bytes");
-                    pipe.commit(msg, &mut room, ROOM_LEN);
-                    committed_bytes += ROOM_LEN as u64;
-                    committed_any = true;
+                    pipe.commit(msg, &mut room, len);
+                    committed_bytes += len as u64;
                     drop(room);
+                    if len < ROOM_LEN {
+                        finished = true;
+                        break;
+                    }
                     next_commit_seq += 1;
                 }
                 other => {
@@ -381,10 +382,11 @@ fn stream_fd_into_rooms(
         }
 
         if finished {
-            wait_out_large_reads(ring, deferred_small_cqes, &mut window, &in_flight_uring);
-            return (Ok(committed_bytes), committed_any);
+            break Ok(committed_bytes);
         }
-    }
+    };
+    wait_out_large_reads(ring, deferred_small_cqes, &mut window, &in_flight_uring);
+    (res, committed_bytes != 0)
 }
 
 /// Waits for every large read still in flight and lets its room go: the
@@ -673,8 +675,7 @@ fn buffer_with_start(buf: &mut Vec<u8>, hint: usize, start: Option<&[u8]>) -> us
 /// `ESPIPE` when `buf.is_empty()`) and promoting to incremental streaming
 /// hashing if the file grows past `SMALL_MEM_CAP`.
 fn finish_sync_hash(mode: blake3::Mode<'_>, file: &mut File, buf: &mut Vec<u8>) -> io::Result<blake3::Hash> {
-    let (reached_eof, sequential) = file_end::pread_rest_capped(file, buf, SMALL_MEM_CAP)?;
-    if reached_eof { Ok(crate::hash_slice_32(mode, buf)) } else { Ok(file_end::finish_hash_streaming_from_prefix(mode, buf, file, sequential)?.hash) }
+    Ok(file_end::finish_positioned_hash(mode, file, buf)?.hash)
 }
 
 struct WarmLargePipe {
@@ -923,7 +924,7 @@ pub(crate) fn hash_paths(
         return;
     }
     let total_threads = crate::threads().get();
-    let max_readers = if args.num_threads().is_some() { crate::max_file_threads(total_threads) } else { total_threads };
+    let max_readers = crate::file_worker_cap(args, total_threads);
     let desired_io_threads = readers(max_readers, nfiles);
     let desired_slots = if desired_io_threads <= 4 { SLOTS_PER_RING_SINGLE } else { SLOTS_PER_RING_MULTI };
 
@@ -934,71 +935,25 @@ pub(crate) fn hash_paths(
     // free slots are tight so EMFILE draining always reclaims its own slots.
     let (io_threads, slots_per_ring) = size_ring_workers(nofile_cap, count_open_fds_below(nofile_cap), desired_io_threads, desired_slots);
 
-    let _file_threads_guard = args.num_threads().map(|_| crate::FileThreadsGuard::enter(io_threads));
+    let _file_threads_guard = args.num_threads.map(|_| crate::FileThreadsGuard::enter(io_threads));
 
-    if io_threads == 1 {
-        let next = AtomicUsize::new(0);
-        let mut collector = crate::OrderedCollector::new(nfiles);
-        run_hybrid_worker(args, paths, forbidden, slots_per_ring, total_threads, 1, &next, &mut |idx, res| {
-            collector.insert_and_drain(idx, res, &mut *on_ordered, || {})
-        });
-        collector.finish("single-reader collector");
-        return;
-    }
-
-    let next = AtomicUsize::new(0);
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<(usize, crate::err::Result<blake3::Hash>)>();
-
-    std::thread::scope(|scope| {
-        for _ in 1..io_threads {
-            if next.load(Ordering::Relaxed) >= nfiles {
-                break;
-            }
-            let (next_ref, tx) = (&next, done_tx.clone());
-            scope.spawn(move || {
-                run_hybrid_worker(args, paths, forbidden, slots_per_ring, total_threads, io_threads, next_ref, &mut |i, res| tx.send((i, res)).is_ok());
-            });
-        }
-        drop(done_tx);
-
-        let mut collector = crate::OrderedCollector::new(nfiles);
-        let mut take = |idx: usize, res: crate::err::Result<blake3::Hash>| -> bool {
-            collector.insert_and_drain(idx, res, &mut *on_ordered, || {
-                next.fetch_max(nfiles, Ordering::SeqCst);
-                #[cfg(test)]
-                {
-                    let hook = AFTER_CANCEL.lock().unwrap().as_ref().map(std::sync::Arc::clone);
-                    if let Some(hook) = hook {
-                        hook();
-                    }
-                }
-            })
-        };
-
-        let mut keep_going = true;
-        run_hybrid_worker(args, paths, forbidden, slots_per_ring, total_threads, io_threads, &next, &mut |i, res| {
-            while let Ok((wi, wres)) = done_rx.try_recv() {
-                if !take(wi, wres) {
-                    keep_going = false;
-                    return false;
+    crate::run_ordered_workers(
+        nfiles,
+        io_threads,
+        |next, emit| {
+            run_hybrid_worker(args, paths, forbidden, slots_per_ring, total_threads, io_threads, next, emit);
+        },
+        on_ordered,
+        |_claimed| {
+            #[cfg(test)]
+            if io_threads > 1 {
+                let hook = AFTER_CANCEL.lock().unwrap().as_ref().map(std::sync::Arc::clone);
+                if let Some(hook) = hook {
+                    hook();
                 }
             }
-            if !take(i, res) {
-                keep_going = false;
-                return false;
-            }
-            true
-        });
-        if keep_going {
-            while let Ok((i, res)) = done_rx.recv() {
-                if !take(i, res) {
-                    break;
-                }
-            }
-        }
-        drop(done_rx);
-        collector.finish("multi-reader collector");
-    });
+        },
+    );
 }
 
 /// Worker-local lifecycle of the `io_uring` cold-file backend.
@@ -1256,7 +1211,7 @@ fn run_hybrid_worker(
                     sink.put(i, Ok(h));
                     continue;
                 }
-                let pool_workers = if args.num_threads().is_some() { crate::pool_threads().get() } else { total_threads };
+                let pool_workers = if args.num_threads.is_some() { crate::pool_threads().get() } else { total_threads };
                 // Don't start a 1-thread global pool singleton when a local
                 // hash suffices; keeps the singleton available for later
                 // parallel batches.
@@ -1318,14 +1273,13 @@ fn run_hybrid_worker(
                     sink.put(i, Ok(h));
                     continue;
                 }
-                Err(crate::direct::Failure::Unavailable) => {}
-                Err(crate::direct::Failure::Changed) => {
-                    direct_changed = true;
-                }
-                Err(crate::direct::Failure::Err(e)) => {
-                    sink.put(i, Err(e.into()));
-                    continue;
-                }
+                Err(f) => match f.changed() {
+                    Ok(changed) => direct_changed = changed,
+                    Err(e) => {
+                        sink.put(i, Err(e.into()));
+                        continue;
+                    }
+                },
             }
         }
 
@@ -1336,51 +1290,27 @@ fn run_hybrid_worker(
         // pool is still uninitialized); fall through to the local streaming
         // reader so later parallel batches keep full width.
         let mut retire_cold_ring = false;
-        let cold_pool_workers = if args.num_threads().is_some() { crate::pool_threads().get() } else { total_threads.min(COLD_RING_MAX_POOL_WORKERS) };
+        let cold_pool_workers = if args.num_threads.is_some() { crate::pool_threads().get() } else { total_threads.min(COLD_RING_MAX_POOL_WORKERS) };
         let use_cold_ring = cold_pool_workers > 1 || crate::actual_pool_threads() != 0;
-        if use_cold_ring && let Some(c) = cold.get_or_init(max_slots) {
+        let ring_outcome = if use_cold_ring && let Some(c) = cold.get_or_init(max_slots) {
             crate::init_pool_once(cold_pool_workers);
             let cpipe = c.cold_large_pipe.get_or_insert_with(|| Pipeline::<usize, ()>::new(args.mode, Limits { messages: 2, rooms: LARGE_WINDOW }));
-            let mut m = block_on(cpipe.message(i, Some(size)));
-            let (stream_res, committed_any) = stream_fd_into_rooms(&mut c.ring, &mut c.deferred_cqes, cpipe, &mut m, file.as_raw_fd(), size);
-            match stream_res {
-                Ok(_committed_bytes) => {
-                    cpipe.end(m);
-                    let h = loop {
-                        if let Some(Event::Hashed { hash, .. }) = cpipe.next_event() {
-                            break hash;
-                        }
-                        block_on(cpipe.ready());
-                    };
-                    sink.put(i, Ok(h));
-                }
-                Err(e) => {
-                    cpipe.abort(m);
-                    while cpipe.next_event().is_none() {
-                        block_on(cpipe.ready());
-                    }
-                    if !committed_any && matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ESPIPE)) {
-                        if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) {
-                            retire_cold_ring = true;
-                        }
-                        let res = if direct_changed {
-                            crate::hash_open_file_streaming_with_meta(args, file, meta)
-                        } else {
-                            crate::hash_open_file_with_meta(args, file, meta).map(|hr| hr.hash)
-                        };
-                        sink.put(i, res);
-                    } else {
-                        sink.put(i, Err(e.into()));
-                    }
-                }
-            }
+            stream_through_pipe(&mut c.ring, &mut c.deferred_cqes, cpipe, i, file.as_raw_fd(), size)
         } else {
-            let res = if direct_changed {
-                crate::hash_open_file_streaming_with_meta(args, file, meta)
-            } else {
-                crate::hash_open_file_with_meta(args, file, meta).map(|hr| hr.hash)
-            };
-            sink.put(i, res);
+            RingStream::Fallback { disable_ring: false }
+        };
+        match ring_outcome {
+            RingStream::Hashed(h, _) => sink.put(i, Ok(h)),
+            RingStream::Err(e) => sink.put(i, Err(e.into())),
+            RingStream::Fallback { disable_ring } => {
+                retire_cold_ring = disable_ring;
+                let res = if direct_changed {
+                    crate::hash_open_file_streaming_with_meta(args, file, meta)
+                } else {
+                    crate::hash_open_file_with_meta(args, file, meta).map(|hr| hr.hash)
+                };
+                sink.put(i, res);
+            }
         }
         if retire_cold_ring {
             cold.retire_and_disable(args, &mut warm_batch, &mut sink);

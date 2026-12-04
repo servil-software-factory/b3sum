@@ -234,8 +234,8 @@ fn direct(
     cvs: &mut Vec<Cv>,
     out: &mut Vec<u8>,
 ) -> Result<blake3::Hash, crate::direct::Failure> {
-    let before = out.len();
-    let done = build(mode, len, cvs, out, |tree, cvs| {
+    // `build` only mutates `out` after `fill(...)?` succeeds, so on `Err` `out` is untouched.
+    build(mode, len, cvs, out, |tree, cvs| {
         // Many of these run at once, one a core: each on its own core's kernels.
         let tree = tree.clone().on_this_core();
         let groups = cvs.len();
@@ -252,11 +252,7 @@ fn direct(
             }
         })?;
         Ok(last.into_inner().expect("the last group was read"))
-    });
-    if done.is_err() {
-        out.truncate(before);
-    }
-    done
+    })
 }
 
 /// Each whole group's chaining value into its slot of `cvs` (a slot a

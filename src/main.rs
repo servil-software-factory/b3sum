@@ -84,26 +84,21 @@ struct Args {
     base_hasher: blake3::convenience::Hasher,
 }
 
+fn print_and_exit(bytes: &[u8]) -> ! {
+    let mut stdout = io::stdout().lock();
+    if let Err(e) = stdout.write_all(bytes).and_then(|()| stdout.flush()) {
+        let _ = writeln!(io::stderr().lock(), "{NAME}: {e}");
+        std::process::exit(1);
+    }
+    std::process::exit(0);
+}
+
 impl Args {
     fn parse() -> err::Result<Self> {
         let parsed = match args::parse_from(std::env::args_os()) {
             Ok(ParseOutcome::Parsed(parsed)) => parsed,
-            Ok(ParseOutcome::Help) => {
-                let mut stdout = io::stdout().lock();
-                if let Err(e) = stdout.write_all(args::HELP_TEXT.as_bytes()).and_then(|()| stdout.flush()) {
-                    let _ = writeln!(io::stderr().lock(), "{NAME}: {e}");
-                    std::process::exit(1);
-                }
-                std::process::exit(0);
-            }
-            Ok(ParseOutcome::Version) => {
-                let mut stdout = io::stdout().lock();
-                if let Err(e) = writeln!(stdout, "b3sums {}", env!("B3SUM_BUILD_VERSION")).and_then(|()| stdout.flush()) {
-                    let _ = writeln!(io::stderr().lock(), "{NAME}: {e}");
-                    std::process::exit(1);
-                }
-                std::process::exit(0);
-            }
+            Ok(ParseOutcome::Help) => print_and_exit(args::HELP_TEXT.as_bytes()),
+            Ok(ParseOutcome::Version) => print_and_exit(concat!("b3sums ", env!("B3SUM_BUILD_VERSION"), "\n").as_bytes()),
             Err(msg) => {
                 let mut stderr = io::stderr().lock();
                 let _ = writeln!(stderr, "error: {msg}\n\nUsage: b3sum [OPTIONS] [FILE]...\n\nFor more information, try '--help'.");
@@ -164,10 +159,6 @@ impl Args {
             Command::Hash { seek, length, .. } => seek == 0 && length <= blake3::OUT_LEN as u64,
             Command::Check { .. } | Command::Outboard { .. } => true,
         }
-    }
-
-    fn num_threads(&self) -> Option<std::num::NonZeroUsize> {
-        self.num_threads
     }
 
     fn check(&self) -> bool {
@@ -270,10 +261,16 @@ impl OutBuf {
     }
 
     #[inline]
-    fn write_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
+    fn check_poison(&self) -> io::Result<()> {
         if self.poisoned {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stdout previously failed"));
         }
+        Ok(())
+    }
+
+    #[inline]
+    fn write_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.check_poison()?;
         if self.buf.len() + bytes.len() > OUT_BUF_CAP {
             self.flush()?;
             if bytes.len() >= OUT_BUF_CAP {
@@ -289,9 +286,7 @@ impl OutBuf {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if self.poisoned {
-            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stdout previously failed"));
-        }
+        self.check_poison()?;
         if !self.buf.is_empty() {
             let (_, res) = write_all_stdout(&self.buf);
             self.buf.clear();
@@ -466,11 +461,7 @@ fn hash_darwin_regular_dev_fd_hash(args: &Args, mut file: File, meta: file_end::
     use std::os::fd::AsFd;
     if meta.len < MAP_LEN as u64 {
         let mut buf = Vec::with_capacity((usize::try_from(meta.len).expect("len < MAP_LEN") + 1).max(4096).min(SMALL_MEM_CAP + 1));
-        let (reached_eof, used_seq) = file_end::pread_rest_capped(&mut file, &mut buf, SMALL_MEM_CAP)?;
-        if reached_eof {
-            return Ok(hash_slice_32(args.mode, &buf));
-        }
-        return Ok(file_end::finish_hash_streaming_from_prefix(args.mode, &buf, &mut file, used_seq)?.hash);
+        return Ok(file_end::finish_positioned_hash(args.mode, &mut file, &mut buf)?.hash);
     }
     if let Ok(len) = usize::try_from(meta.len)
         && len >= MAP_LEN
@@ -574,12 +565,7 @@ pub(crate) fn hash_open_file_with_meta(args: &Args, mut file: File, fd_meta: fil
         let size = fd_meta.len;
         if size < MAP_LEN as u64 {
             let cap = (usize::try_from(size).expect("size < MAP_LEN") + 1).max(4096).min(SMALL_MEM_CAP + 1);
-            let mut buf = Vec::with_capacity(cap);
-            let reached_eof = file_end::read_sequential_capped(&mut file, &mut buf, SMALL_MEM_CAP)?;
-            if reached_eof {
-                return Ok(HashRead { hash: hash_slice_32(args.mode, &buf), bytes_hashed: buf.len() as u64, cursor_moved: true });
-            }
-            return Ok(file_end::finish_hash_streaming_from_prefix(args.mode, &buf, &mut file, true)?);
+            return Ok(file_end::hash_small_sequential(args.mode, &mut file, cap)?);
         }
 
         if let Ok(len) = usize::try_from(size)
@@ -607,12 +593,7 @@ pub(crate) fn hash_open_file_with_meta(args: &Args, mut file: File, fd_meta: fil
             if threads().get() == 1 {
                 drop(map);
                 if size < POOL_START_LEN as u64 {
-                    let mut buf = Vec::with_capacity((len + 1).min(SMALL_MEM_CAP + 1));
-                    let reached_eof = file_end::read_sequential_capped(&mut file, &mut buf, SMALL_MEM_CAP)?;
-                    if reached_eof {
-                        return Ok(HashRead { hash: hash_slice_32(args.mode, &buf), bytes_hashed: buf.len() as u64, cursor_moved: true });
-                    }
-                    return Ok(file_end::finish_hash_streaming_from_prefix(args.mode, &buf, &mut file, true)?);
+                    return Ok(file_end::hash_small_sequential(args.mode, &mut file, (len + 1).min(SMALL_MEM_CAP + 1))?);
                 }
                 if let Some(res) = linux_pipe::hash_single_cold_large_file_1t(args, &file, size) {
                     let (hash, bytes_hashed) = res?;
@@ -627,37 +608,31 @@ pub(crate) fn hash_open_file_with_meta(args: &Args, mut file: File, fd_meta: fil
                 // `--num-threads`, concurrent file workers lease extra direct
                 // threads from one shared spare permit pool so total active
                 // threads stay within `--num-threads`.
-                let want_total = if args.num_threads().is_some() { pool_threads().get() } else { threads().get() }.min(DIRECT_THREADS);
+                let want_total = if args.num_threads.is_some() { pool_threads().get() } else { threads().get() }.min(DIRECT_THREADS);
                 let permits = DirectPermits::acquire(want_total.saturating_sub(1));
                 let direct_threads = 1 + permits.extra;
                 if direct::is_for(&file, size) {
-                    match direct::hash(args.mode, &file, len, direct_threads, &mut direct::Piece::new()) {
+                    let direct_res = direct::hash(args.mode, &file, len, direct_threads, &mut direct::Piece::new());
+                    drop(permits);
+                    match direct_res {
                         Ok(h) => {
-                            drop(permits);
                             drop(map);
                             return Ok(HashRead { hash: h, bytes_hashed: len as u64, cursor_moved: false });
                         }
-                        Err(direct::Failure::Unavailable) => {
-                            // O_DIRECT could not be opened or was refused (`EINVAL`) on this
-                            // fd/fs: fall through to mapped multi-core or streaming below.
-                        }
-                        Err(direct::Failure::Changed) => {
-                            // The direct reader observed the file grew or shrank: discard
-                            // the stale mapping and stream the open descriptor to actual EOF.
-                            drop(permits);
-                            drop(map);
-                            let mut hasher = args.base_hasher.clone();
-                            let bytes_hashed = update_from_counted(&mut hasher, file)?;
-                            return Ok(HashRead { hash: hasher.finalize(), bytes_hashed, cursor_moved: true });
-                        }
-                        Err(direct::Failure::Err(e)) => {
-                            drop(permits);
-                            drop(map);
-                            return Err(e.into());
+                        Err(f) => {
+                            if f.changed()? {
+                                // The direct reader observed the file grew or shrank: discard
+                                // the stale mapping and stream the open descriptor to actual EOF.
+                                drop(map);
+                                let mut hasher = args.base_hasher.clone();
+                                let bytes_hashed = update_from_counted(&mut hasher, file)?;
+                                return Ok(HashRead { hash: hasher.finalize(), bytes_hashed, cursor_moved: true });
+                            }
                         }
                     }
+                } else {
+                    drop(permits);
                 }
-                drop(permits);
                 if let Some(map) = map {
                     // Multi-threaded single cold file (`>= 512 KiB`): start the pool
                     // only if the budget allows `> 1` threads so a temporary width of 1
@@ -915,7 +890,7 @@ fn confine_cli_once() {
 /// the first `threads()` demand (so single-threaded paths that never ask for
 /// workers skip `/sys/devices/system` NUMA discovery: BLAKE3 #469).
 pub(crate) fn configure_threads(args: &Args) {
-    if let Some(requested) = args.num_threads() {
+    if let Some(requested) = args.num_threads {
         #[cfg(target_os = "linux")]
         if requested.get() > 1 {
             confine_cli_once();
@@ -1146,27 +1121,19 @@ fn write_hash_text(hash: &blake3::Hash, args: &Args, out: &mut OutBuf) -> err::R
 /// callback (`write_hash_text` or `write_hex_output`), preserving the zero-
 /// allocation path for plain UTF-8 names.
 fn write_formatted_line(path: &Path, format: args::TextFormat, out: &mut OutBuf, write_digest: impl FnOnce(&mut OutBuf) -> err::Result<()>) -> err::Result<()> {
-    match format {
-        args::TextFormat::DigestOnly => {
-            write_digest(out)?;
-            out.write_bytes(b"\n")?;
-            return out.finish_line().map_err(Into::into);
+    if format == args::TextFormat::DigestOnly {
+        write_digest(out)?;
+    } else {
+        let FilepathString { filepath_string, is_escaped } = filepath_to_string(path);
+        if is_escaped {
+            out.write_bytes(b"\\")?;
         }
-        args::TextFormat::Bsd => {
-            let FilepathString { filepath_string, is_escaped } = filepath_to_string(path);
-            if is_escaped {
-                out.write_bytes(b"\\")?;
-            }
+        if format == args::TextFormat::Bsd {
             out.write_bytes(b"BLAKE3 (")?;
             out.write_bytes(filepath_string.as_bytes())?;
             out.write_bytes(b") = ")?;
             write_digest(out)?;
-        }
-        args::TextFormat::Gnu => {
-            let FilepathString { filepath_string, is_escaped } = filepath_to_string(path);
-            if is_escaped {
-                out.write_bytes(b"\\")?;
-            }
+        } else {
             write_digest(out)?;
             out.write_bytes(b"  ")?;
             out.write_bytes(filepath_string.as_bytes())?;
@@ -1185,32 +1152,29 @@ pub(crate) fn print_hash_output(hash: blake3::Hash, path: &Path, args: &Args, ou
     }
 }
 
-fn write_hex_output(mut output: blake3::OutputReader, args: &Args, out: &mut OutBuf) -> err::Result<()> {
-    let mut len = args.len();
-    let mut block = [0u8; blake3::BLOCK_LEN];
-    let mut hex_buf = [0u8; 2 * blake3::BLOCK_LEN];
+fn for_each_output_block<const N: usize>(mut output: blake3::OutputReader, mut len: u64, mut emit: impl FnMut(&[u8]) -> io::Result<()>) -> err::Result<()> {
+    let mut block = [0u8; N];
     while len > 0 {
         // Only the bytes asked for: the output's last bytes are no whole
         // block, and filling one past its end is a panic.
-        let take_bytes = usize::try_from(cmp::min(len, block.len() as u64)).expect("bounded by block.len()");
+        let take_bytes = usize::try_from(cmp::min(len, N as u64)).expect("bounded by N");
         output.fill(&mut block[..take_bytes]);
-        encode_hex_stack(&block[..take_bytes], &mut hex_buf[..2 * take_bytes]);
-        out.write_bytes(&hex_buf[..2 * take_bytes])?;
+        emit(&block[..take_bytes])?;
         len -= take_bytes as u64;
     }
     Ok(())
 }
 
-fn write_raw_output(mut output: blake3::OutputReader, args: &Args, out: &mut OutBuf) -> err::Result<()> {
-    let mut len = args.len();
-    let mut block = [0u8; 4096];
-    while len > 0 {
-        let take_bytes = usize::try_from(cmp::min(len, block.len() as u64)).expect("bounded by block.len()");
-        output.fill(&mut block[..take_bytes]);
-        out.write_bytes(&block[..take_bytes])?;
-        len -= take_bytes as u64;
-    }
-    Ok(())
+fn write_hex_output(output: blake3::OutputReader, args: &Args, out: &mut OutBuf) -> err::Result<()> {
+    let mut hex_buf = [0u8; 2 * blake3::BLOCK_LEN];
+    for_each_output_block::<{ blake3::BLOCK_LEN }>(output, args.len(), |chunk| {
+        encode_hex_stack(chunk, &mut hex_buf[..2 * chunk.len()]);
+        out.write_bytes(&hex_buf[..2 * chunk.len()])
+    })
+}
+
+fn write_raw_output(output: blake3::OutputReader, args: &Args, out: &mut OutBuf) -> err::Result<()> {
+    for_each_output_block::<4096>(output, args.len(), |chunk| out.write_bytes(chunk))
 }
 
 fn print_output(output: blake3::OutputReader, path: &Path, args: &Args, out: &mut OutBuf) -> err::Result<()> {
@@ -1311,48 +1275,19 @@ impl ParsedCheckLine {
     }
 }
 
-fn split_untagged_check_line(line_after_slash: &str) -> Option<(&str, &str)> {
-    line_after_slash.split_once("  ")
-}
+fn parse_check_line(line: &str) -> err::Result<ParsedCheckLine> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    ensure!(!line.is_empty(), "Empty line");
+    let stripped = line.strip_prefix('\\');
+    let body = stripped.unwrap_or(line);
 
-fn split_tagged_check_line(line_after_slash: &str) -> Option<(&str, &str)> {
-    let prefix = "BLAKE3 (";
-    if !line_after_slash.starts_with(prefix) {
-        return None;
-    }
-    line_after_slash[prefix.len()..].rsplit_once(") = ")
-}
-
-fn parse_check_line(mut line: &str) -> err::Result<ParsedCheckLine> {
-    line = line.trim_end_matches(['\r', '\n']);
-    let Some(first) = line.chars().next() else {
-        bail!("Empty line");
-    };
-    let line_after_slash;
-    let is_escaped;
-    if first == '\\' {
-        is_escaped = true;
-        line_after_slash = &line[1..];
-    } else {
-        is_escaped = false;
-        line_after_slash = line;
-    }
-
-    let hash_text;
-    let file_str;
-    // The tagged form first: it is told by its start and its last
-    // `) = `, and its name may hold two spaces, which is how the other
-    // form is cut (a file named `a  b` made a line of --tag that --check
-    // called an invalid hash).
-    if let Some((left, right)) = split_tagged_check_line(line_after_slash) {
-        file_str = left;
-        hash_text = right;
-    } else if let Some((left, right)) = split_untagged_check_line(line_after_slash) {
-        hash_text = left;
-        file_str = right;
-    } else {
+    // The tagged form first: it is told by its start and its last `) = `, and
+    // its name may hold two spaces, which is how the other form is cut (a file
+    // named `a  b` made a line of --tag that --check called an invalid hash).
+    let Some((hash_text, file_str)) = body.strip_prefix("BLAKE3 (").and_then(|s| s.rsplit_once(") = ")).map(|(p, h)| (h, p)).or_else(|| body.split_once("  "))
+    else {
         bail!("Invalid check line format");
-    }
+    };
 
     let mut hash_bytes = [0; blake3::OUT_LEN];
     let hex_bytes = hash_text.as_bytes();
@@ -1362,11 +1297,16 @@ fn parse_check_line(mut line: &str) -> err::Result<ParsedCheckLine> {
     }
     let expected_hash: blake3::Hash = hash_bytes.into();
 
-    let (file_path_string, escaped_display) = if is_escaped { (unescape(file_str)?, Some("\\".to_string() + file_str)) } else { (file_str.to_string(), None) };
+    let (file_path_string, escaped_display) =
+        if stripped.is_some() { (unescape(file_str)?, Some("\\".to_string() + file_str)) } else { (file_str.to_string(), None) };
     ensure!(!file_path_string.is_empty(), "empty file path");
     check_for_invalid_characters(&file_path_string)?;
 
     Ok(ParsedCheckLine { escaped_display, file_path: file_path_string.into(), expected_hash })
+}
+
+pub(crate) fn file_worker_cap(args: &Args, total: usize) -> usize {
+    if args.num_threads.is_some() { max_file_threads(total) } else { total }
 }
 
 /// Hash `paths` in standard 32-byte mode (`seek == 0 && len <= 32`) across
@@ -1402,9 +1342,8 @@ fn hash_paths_32(
     }
 
     let total = threads().get();
-    let max_workers = if args.num_threads().is_some() { max_file_threads(total) } else { total };
-    let threads = max_workers.min(paths.len());
-    let _file_threads_guard = args.num_threads().map(|_| FileThreadsGuard::enter(threads));
+    let threads = file_worker_cap(args, total).min(paths.len());
+    let _file_threads_guard = args.num_threads.map(|_| FileThreadsGuard::enter(threads));
     run_ordered_collector(paths.len(), threads, |i| hash_path_hash(args, &paths[i], stdin_ctx, forbidden), on_ordered);
 }
 
@@ -1447,43 +1386,41 @@ impl<T> OrderedCollector<T> {
     }
 }
 
-/// Shared parallel ordered collector for generic plain and extended-output
-/// multi-file runs: workers claim indices via `next`, send results to the
-/// main collector, and emit a contiguous prefix in order. When `on_ordered`
-/// returns `false`, one close path publishes `next.fetch_max(count, SeqCst)`
-/// and drops `done_rx` before joining workers so helpers stop claiming new
-/// operands immediately. Asserts `emitted == count` on normal completion.
-pub(crate) fn run_ordered_collector<O: Send>(count: usize, threads: usize, work: impl Fn(usize) -> O + Sync, on_ordered: impl FnMut(usize, O) -> bool) {
-    run_ordered_collector_inner(count, threads, work, on_ordered, |_| {});
-}
-
-pub(crate) fn run_ordered_collector_inner<O: Send>(
+/// Shared parallel ordered collector for generic plain, extended-output, and
+/// Linux hybrid multi-file runs: up to `threads - 1` helper workers and the
+/// main thread pull indices via `next` and emit through `emit`. When
+/// `on_ordered` returns `false`, one close path publishes
+/// `next.fetch_max(count, SeqCst)` and drops `done_rx` before joining helpers
+/// so workers stop claiming new operands immediately.
+pub(crate) fn run_ordered_workers<O: Send>(
     count: usize,
     threads: usize,
-    work: impl Fn(usize) -> O + Sync,
+    worker: impl Fn(&std::sync::atomic::AtomicUsize, &mut dyn FnMut(usize, O) -> bool) + Sync,
     mut on_ordered: impl FnMut(usize, O) -> bool,
     mut after_cancel: impl FnMut(usize),
 ) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let next = AtomicUsize::new(0);
+    if threads <= 1 {
+        let mut collector = OrderedCollector::new(count);
+        worker(&next, &mut |i, output| {
+            collector.insert_and_drain(i, output, &mut on_ordered, || {
+                let claimed_before_close = next.fetch_max(count, Ordering::SeqCst).min(count);
+                after_cancel(claimed_before_close);
+            })
+        });
+        collector.finish("ordered collector");
+        return;
+    }
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
         for _ in 1..threads {
             if next.load(Ordering::Acquire) >= count {
                 break;
             }
-            let (next, done_tx, work) = (&next, done_tx.clone(), &work);
+            let (next, done_tx, worker) = (&next, done_tx.clone(), &worker);
             scope.spawn(move || {
-                loop {
-                    let i = next.fetch_add(1, Ordering::AcqRel);
-                    if i >= count {
-                        break;
-                    }
-                    let output = work(i);
-                    if done_tx.send((i, output)).is_err() {
-                        break;
-                    }
-                }
+                worker(next, &mut |i, output| done_tx.send((i, output)).is_ok());
             });
         }
         drop(done_tx);
@@ -1496,25 +1433,19 @@ pub(crate) fn run_ordered_collector_inner<O: Send>(
             })
         };
         let mut keep_going = true;
-        loop {
-            let i = next.fetch_add(1, Ordering::AcqRel);
-            if i >= count {
-                break;
-            }
-            if !take(i, work(i)) {
+        worker(&next, &mut |i, output| {
+            if !take(i, output) {
                 keep_going = false;
-                break;
+                return false;
             }
             while let Ok((wi, wout)) = done_rx.try_recv() {
                 if !take(wi, wout) {
                     keep_going = false;
-                    break;
+                    return false;
                 }
             }
-            if !keep_going {
-                break;
-            }
-        }
+            true
+        });
         if keep_going {
             while let Ok((i, output)) = done_rx.recv() {
                 if !take(i, output) {
@@ -1527,16 +1458,38 @@ pub(crate) fn run_ordered_collector_inner<O: Send>(
     });
 }
 
+pub(crate) fn run_ordered_collector<O: Send>(count: usize, threads: usize, work: impl Fn(usize) -> O + Sync, on_ordered: impl FnMut(usize, O) -> bool) {
+    run_ordered_collector_inner(count, threads, work, on_ordered, |_| {});
+}
+
+pub(crate) fn run_ordered_collector_inner<O: Send>(
+    count: usize,
+    threads: usize,
+    work: impl Fn(usize) -> O + Sync,
+    on_ordered: impl FnMut(usize, O) -> bool,
+    after_cancel: impl FnMut(usize),
+) {
+    use std::sync::atomic::Ordering;
+    run_ordered_workers(
+        count,
+        threads,
+        |next, emit| loop {
+            let i = next.fetch_add(1, Ordering::AcqRel);
+            if i >= count || !emit(i, work(i)) {
+                break;
+            }
+        },
+        on_ordered,
+        after_cancel,
+    );
+}
+
 /// The outboards' files are created by this many threads, apart from the
 /// ones that hash: creating a file takes its directory's lock, so more
 /// threads than a few only wait for one another, and the hashing threads
 /// would wait with them.
 const OUTBOARD_WRITERS: usize = 2;
 
-/// `--outboard DIR`: each file's hash, printed as ever, and its outboard
-/// written to DIR/<hash>.obao4 (outboard.rs).
-///
-/// The files are shared out among threads started once for the run, each
 /// Record one operand failure, flush buffered stdout before writing the
 /// diagnostic to stderr, and return `false` if stdout is now poisoned (caller
 /// must stop). Shared by every operand driver.
@@ -1547,19 +1500,10 @@ fn report_failure(path: &Path, err: impl core::fmt::Display, out: &mut OutBuf, f
     !out.is_poisoned()
 }
 
-fn run_outboard_sequential(args: &Args, dir: &Path, stdin_ctx: &StdinContext, in_a_file: Option<usize>, out: &mut OutBuf) -> u64 {
-    let mut rooms = outboard::Rooms::new();
-    let mut nodes = Vec::new();
+fn run_sequential(paths: &[PathBuf], out: &mut OutBuf, mut op: impl FnMut(&Path, &mut OutBuf) -> err::Result<()>) -> u64 {
     let mut failed = 0u64;
-    for path in &args.file_args {
-        nodes.clear();
-        let res = outboard_of(args, path, stdin_ctx, in_a_file, &mut rooms, &mut nodes).and_then(|hash| {
-            if !nodes.is_empty() {
-                outboard::write_in(dir, &hash, &nodes)?;
-            }
-            print_hash_output(hash, path, args, out)
-        });
-        if let Err(e) = res
+    for path in paths {
+        if let Err(e) = op(path, out)
             && !report_failure(path, e, out, &mut failed)
         {
             break;
@@ -1568,6 +1512,38 @@ fn run_outboard_sequential(args: &Args, dir: &Path, stdin_ctx: &StdinContext, in
     failed
 }
 
+fn emit_ordered<'a, T>(
+    args: &'a Args,
+    out: &'a mut OutBuf,
+    failed: &'a mut u64,
+    print: impl Fn(T, &Path, &Args, &mut OutBuf) -> err::Result<()> + 'a,
+) -> impl FnMut(usize, err::Result<T>) -> bool + 'a {
+    move |idx, res| {
+        let path = &args.file_args[idx];
+        match res.and_then(|val| print(val, path, args, out)) {
+            Ok(()) => true,
+            Err(e) => report_failure(path, e, out, failed),
+        }
+    }
+}
+
+fn run_outboard_sequential(args: &Args, dir: &Path, stdin_ctx: &StdinContext, in_a_file: Option<usize>, out: &mut OutBuf) -> u64 {
+    let mut rooms = outboard::Rooms::new();
+    let mut nodes = Vec::new();
+    run_sequential(&args.file_args, out, |path, out| {
+        nodes.clear();
+        let hash = outboard_of(args, path, stdin_ctx, in_a_file, &mut rooms, &mut nodes)?;
+        if !nodes.is_empty() {
+            outboard::write_in(dir, &hash, &nodes)?;
+        }
+        print_hash_output(hash, path, args, out)
+    })
+}
+
+/// `--outboard DIR`: each file's hash, printed as ever, and its outboard
+/// written to DIR/<hash>.obao4 (outboard.rs).
+///
+/// The files are shared out among threads started once for the run, each
 /// with rooms of its own for a file's bytes and chaining values; where
 /// there are fewer files than threads, each file takes several. A thread
 /// hands each non-empty outboard to the writers and takes the next file.
@@ -1595,8 +1571,7 @@ fn outboard_inputs(args: &Args, dir: &Path, stdin_ctx: &StdinContext, out: &mut 
         return run_outboard_sequential(args, dir, stdin_ctx, None, out);
     }
     let total = threads().get();
-    let max_workers = if args.num_threads().is_some() { max_file_threads(total) } else { total };
-    let workers = max_workers.min(paths.len());
+    let workers = file_worker_cap(args, total).min(paths.len());
     if workers <= 1 {
         return run_outboard_sequential(args, dir, stdin_ctx, Some(1), out);
     }
@@ -1672,13 +1647,7 @@ fn outboard_inputs(args: &Args, dir: &Path, stdin_ctx: &StdinContext, out: &mut 
         drop(done_tx);
 
         let mut collector = OrderedCollector::new(paths.len());
-        let mut on_ordered = |idx: usize, res: err::Result<blake3::Hash>| -> bool {
-            let path = &paths[idx];
-            match res.and_then(|hash| print_hash_output(hash, path, args, out)) {
-                Ok(()) => true,
-                Err(e) => report_failure(path, e, out, &mut failed),
-            }
-        };
+        let mut on_ordered = emit_ordered(args, out, &mut failed, print_hash_output);
         while let Ok((i, res)) = done_rx.recv() {
             if !collector.insert_and_drain(i, res, &mut on_ordered, || {
                 canceled.store(true, Ordering::Relaxed);
@@ -1737,41 +1706,29 @@ fn outboard_of(
         let mut combined = io::Cursor::new(&bytes[..]).chain(&mut file);
         return Ok(outboard::outboard_from_reader(mode, &mut combined, &mut rooms.cvs, nodes)?);
     }
-    #[cfg(target_os = "linux")]
-    let mut skip_map_after_change = false;
-    #[cfg(target_os = "linux")]
     if fd_meta.is_file() {
+        #[cfg(target_os = "linux")]
         match outboard::outboard_direct(mode, &file, fd_meta.len, resolve_threads(), &mut rooms.piece, &mut rooms.cvs, nodes) {
             Ok(hash) => return Ok(hash),
-            Err(direct::Failure::Unavailable) => {}
-            Err(direct::Failure::Changed) => skip_map_after_change = true,
-            Err(direct::Failure::Err(e)) => return Err(e.into()),
+            Err(f) => {
+                if f.changed()? {
+                    return Ok(outboard::outboard_from_reader(mode, &mut file, &mut rooms.cvs, nodes)?);
+                }
+            }
         }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let skip_map_after_change = false;
-    if fd_meta.is_file()
-        && fd_meta.len > 0
-        && !skip_map_after_change
-        && let Some(map) = args.map(&file, fd_meta.len)
-    {
-        let hash = outboard::outboard(mode, &map, resolve_threads(), &mut rooms.cvs, nodes);
-        hold(map);
-        return Ok(hash);
+        if fd_meta.len > 0
+            && let Some(map) = args.map(&file, fd_meta.len)
+        {
+            let hash = outboard::outboard(mode, &map, resolve_threads(), &mut rooms.cvs, nodes);
+            hold(map);
+            return Ok(hash);
+        }
     }
     Ok(outboard::outboard_from_reader(mode, &mut file, &mut rooms.cvs, nodes)?)
 }
 
 fn run_xof_sequential(args: &Args, stdin_ctx: &StdinContext, out: &mut OutBuf) -> u64 {
-    let mut failed = 0u64;
-    for path in &args.file_args {
-        if let Err(e) = hash_path(args, path, stdin_ctx).and_then(|output| print_output(output, path, args, out))
-            && !report_failure(path, e, out, &mut failed)
-        {
-            break;
-        }
-    }
-    failed
+    run_sequential(&args.file_args, out, |path, out| hash_path(args, path, stdin_ctx).and_then(|o| print_output(o, path, args, out)))
 }
 
 fn hash_inputs(args: &Args, stdin_ctx: &StdinContext, out: &mut OutBuf) -> u64 {
@@ -1783,30 +1740,15 @@ fn hash_inputs(args: &Args, stdin_ctx: &StdinContext, out: &mut OutBuf) -> u64 {
         // before opening the next so a later blocking FIFO/stream never holds
         // back earlier ready hashes (while each large file still uses all
         // hashing threads). Redirected runs stay on the batched pipelines (BLAKE3 #465).
-        let mut failed = 0u64;
-        for path in &args.file_args {
-            let res = if args.is_standard_32() {
-                hash_path_hash(args, path, stdin_ctx, None).and_then(|h| print_hash_output(h, path, args, out))
-            } else {
-                hash_path(args, path, stdin_ctx).and_then(|o| print_output(o, path, args, out))
-            };
-            if let Err(e) = res
-                && !report_failure(path, e, out, &mut failed)
-            {
-                break;
-            }
-        }
-        return failed;
+        return if args.is_standard_32() {
+            run_sequential(&args.file_args, out, |path, out| hash_path_hash(args, path, stdin_ctx, None).and_then(|h| print_hash_output(h, path, args, out)))
+        } else {
+            run_xof_sequential(args, stdin_ctx, out)
+        };
     }
     if args.is_standard_32() {
         let mut failed = 0u64;
-        hash_paths_32(args, &args.file_args, stdin_ctx, None, &mut |idx, res| {
-            let path = &args.file_args[idx];
-            match res.and_then(|h| print_hash_output(h, path, args, out)) {
-                Ok(()) => true,
-                Err(e) => report_failure(path, e, out, &mut failed),
-            }
-        });
+        hash_paths_32(args, &args.file_args, stdin_ctx, None, &mut emit_ordered(args, out, &mut failed, print_hash_output));
         return failed;
     }
 
@@ -1817,9 +1759,8 @@ fn hash_inputs(args: &Args, stdin_ctx: &StdinContext, out: &mut OutBuf) -> u64 {
     }
 
     let total = threads().get();
-    let max_workers = if args.num_threads().is_some() { max_file_threads(total) } else { total };
-    let worker_threads = max_workers.min(args.file_args.len());
-    let _file_threads_guard = args.num_threads().map(|_| FileThreadsGuard::enter(worker_threads));
+    let worker_threads = file_worker_cap(args, total).min(args.file_args.len());
+    let _file_threads_guard = args.num_threads.map(|_| FileThreadsGuard::enter(worker_threads));
     if worker_threads <= 1 {
         return run_xof_sequential(args, stdin_ctx, out);
     }
@@ -1828,13 +1769,7 @@ fn hash_inputs(args: &Args, stdin_ctx: &StdinContext, out: &mut OutBuf) -> u64 {
         args.file_args.len(),
         worker_threads,
         |i| hash_path(args, &args.file_args[i], stdin_ctx),
-        |idx, res| {
-            let path = &args.file_args[idx];
-            match res.and_then(|output| print_output(output, path, args, out)) {
-                Ok(()) => true,
-                Err(e) => report_failure(path, e, out, &mut failed),
-            }
-        },
+        emit_ordered(args, out, &mut failed, print_output),
     );
     failed
 }
@@ -1864,10 +1799,6 @@ fn emit_checked_result(display: &str, expected_hash: blake3::Hash, res: err::Res
     }
 }
 
-fn emit_checked_entry(parsed: ParsedCheckLine, res: err::Result<blake3::Hash>, args: &Args, out: &mut OutBuf) -> err::Result<bool> {
-    emit_checked_result(parsed.display_str(), parsed.expected_hash, res, args, out)
-}
-
 /// Hard byte cap on one `--check` line (1 MiB, well above any OS path limit +
 /// escapes + digest) so pointing `--check` at a giant newline-free file cannot
 /// exhaust memory before reporting a parse error.
@@ -1878,18 +1809,40 @@ const MAX_CHECK_LINE_BYTES: usize = 1 << 20;
 /// gigabytes of paths before hashing and draining.
 const MAX_CHECK_BATCH_BYTES: usize = 8 << 20;
 
-enum CheckBatchEntry {
+/// Ordinary batchable file entry: the `PathBuf` lives once in
+/// `batch_paths[batch_idx]` (zero duplicate `PathBuf` clone); `escaped_display`
+/// is `Some` only when the manifest line used backslash escaping.
+struct BatchFile {
+    escaped_display: Option<String>,
+    expected_hash: blake3::Hash,
+    batch_idx: usize,
+}
+
+/// One classified check record; `F` is `ParsedCheckLine` while pending and
+/// `BatchFile` once admitted to a batch.
+enum CheckRecord<F> {
     ParseErr(err::Error),
     Own(ParsedCheckLine),
     Stdin(ParsedCheckLine),
-    /// Ordinary batchable file path: the `PathBuf` lives once in `batch_paths[batch_idx]`
-    /// (zero duplicate `PathBuf` clone); `escaped_display` is `Some` only when the
-    /// manifest line used backslash escaping so unescaped paths store one copy total.
-    File {
-        escaped_display: Option<String>,
-        expected_hash: blake3::Hash,
-        batch_idx: usize,
-    },
+    File(F),
+}
+
+impl CheckRecord<ParsedCheckLine> {
+    fn retained_bytes(&self) -> usize {
+        match self {
+            CheckRecord::ParseErr(_) => 64,
+            CheckRecord::Own(p) | CheckRecord::Stdin(p) | CheckRecord::File(p) => p.retained_bytes(),
+        }
+    }
+
+    fn map_file<G>(self, f: impl FnOnce(ParsedCheckLine) -> G) -> CheckRecord<G> {
+        match self {
+            CheckRecord::ParseErr(e) => CheckRecord::ParseErr(e),
+            CheckRecord::Own(p) => CheckRecord::Own(p),
+            CheckRecord::Stdin(p) => CheckRecord::Stdin(p),
+            CheckRecord::File(p) => CheckRecord::File(f(p)),
+        }
+    }
 }
 
 /// Read one line from `reader` with a hard byte bound `max_bytes`, draining
@@ -1898,7 +1851,6 @@ enum CheckBatchEntry {
 fn read_check_line_bounded<'a>(reader: &mut impl BufRead, raw: &'a mut Vec<u8>, max_bytes: usize) -> io::Result<Option<Result<&'a str, err::Error>>> {
     raw.clear();
     let mut too_long = false;
-    let mut saw_any = false;
     loop {
         let avail = match reader.fill_buf() {
             Ok(buf) => buf,
@@ -1908,55 +1860,28 @@ fn read_check_line_bounded<'a>(reader: &mut impl BufRead, raw: &'a mut Vec<u8>, 
         if avail.is_empty() {
             break;
         }
-        saw_any = true;
-        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
-            let take = pos + 1;
+        let newline = avail.iter().position(|&b| b == b'\n');
+        let take = newline.map_or(avail.len(), |pos| pos + 1);
+        if !too_long {
+            too_long = take > max_bytes - raw.len();
             if !too_long {
-                if raw.len() + take > max_bytes {
-                    too_long = true;
-                } else {
-                    raw.extend_from_slice(&avail[..take]);
-                }
+                raw.extend_from_slice(&avail[..take]);
             }
-            reader.consume(take);
+        }
+        reader.consume(take);
+        if newline.is_some() {
             break;
         }
-        let n = avail.len();
-        if !too_long {
-            if raw.len() + n > max_bytes {
-                too_long = true;
-            } else {
-                raw.extend_from_slice(avail);
-            }
-        }
-        reader.consume(n);
-    }
-    if !saw_any {
-        return Ok(None);
     }
     if too_long {
         return Ok(Some(Err(format_err!("Check line exceeds maximum length"))));
     }
+    if raw.is_empty() {
+        return Ok(None);
+    }
     match std::str::from_utf8(raw) {
         Ok(s) => Ok(Some(Ok(s))),
         Err(_) => Ok(Some(Err(format_err!("Invalid UTF-8 in check line")))),
-    }
-}
-
-/// One classified record awaiting placement in a check batch.
-enum PendingCheckRecord {
-    ParseErr(err::Error),
-    Own(ParsedCheckLine),
-    Stdin(ParsedCheckLine),
-    File(ParsedCheckLine),
-}
-
-impl PendingCheckRecord {
-    fn retained_bytes(&self) -> usize {
-        match self {
-            PendingCheckRecord::ParseErr(_) => 64,
-            PendingCheckRecord::Own(p) | PendingCheckRecord::Stdin(p) | PendingCheckRecord::File(p) => p.retained_bytes(),
-        }
     }
 }
 
@@ -1969,8 +1894,8 @@ impl PendingCheckRecord {
 fn collect_check_batch(
     reader: &mut impl BufRead,
     raw_line: &mut Vec<u8>,
-    pending: &mut Option<PendingCheckRecord>,
-    entries: &mut Vec<CheckBatchEntry>,
+    pending: &mut Option<CheckRecord<ParsedCheckLine>>,
+    entries: &mut Vec<CheckRecord<BatchFile>>,
     batch_paths: &mut Vec<PathBuf>,
     max_entries: usize,
     max_batch_bytes: usize,
@@ -1989,12 +1914,12 @@ fn collect_check_batch(
                     return Ok(true);
                 };
                 match line_res.and_then(parse_check_line) {
-                    Err(e) => PendingCheckRecord::ParseErr(e),
-                    Ok(parsed) if is_the_checkfile(&parsed.file_path) => PendingCheckRecord::Own(parsed),
+                    Err(e) => CheckRecord::ParseErr(e),
+                    Ok(parsed) if is_the_checkfile(&parsed.file_path) => CheckRecord::Own(parsed),
                     Ok(parsed) if matches!(stdin_ctx.classify(&parsed.file_path), InputRole::StdinDash | InputRole::StdinStreamAlias) => {
-                        PendingCheckRecord::Stdin(parsed)
+                        CheckRecord::Stdin(parsed)
                     }
-                    Ok(parsed) => PendingCheckRecord::File(parsed),
+                    Ok(parsed) => CheckRecord::File(parsed),
                 }
             }
         };
@@ -2004,48 +1929,42 @@ fn collect_check_batch(
             return Ok(false);
         }
         retained_bytes = retained_bytes.saturating_add(rec_bytes);
-        match rec {
-            PendingCheckRecord::ParseErr(e) => entries.push(CheckBatchEntry::ParseErr(e)),
-            PendingCheckRecord::Own(parsed) => entries.push(CheckBatchEntry::Own(parsed)),
-            PendingCheckRecord::Stdin(parsed) => entries.push(CheckBatchEntry::Stdin(parsed)),
-            PendingCheckRecord::File(parsed) => {
-                let batch_idx = batch_paths.len();
-                batch_paths.push(parsed.file_path);
-                entries.push(CheckBatchEntry::File { escaped_display: parsed.escaped_display, expected_hash: parsed.expected_hash, batch_idx });
-            }
-        }
+        entries.push(rec.map_file(|parsed| {
+            let batch_idx = batch_paths.len();
+            batch_paths.push(parsed.file_path);
+            BatchFile { escaped_display: parsed.escaped_display, expected_hash: parsed.expected_hash, batch_idx }
+        }));
     }
     Ok(false)
 }
 
-/// Owning reader for a checkfile source, binding every positioned `pread`
-/// reader to the lifetime of its open descriptor instead of a raw fd.
-enum CheckfileReader<'a> {
+enum CheckfileSource<'a> {
     File(File),
     Stdin(io::StdinLock<'a>),
+}
+
+/// Owning reader for a checkfile source, binding every positioned `pread`
+/// reader to the lifetime of its open descriptor instead of a raw fd.
+struct CheckfileReader<'a> {
+    source: CheckfileSource<'a>,
     #[cfg(target_os = "macos")]
-    PreadFile {
-        file: File,
-        offset: u64,
-    },
-    #[cfg(target_os = "macos")]
-    PreadStdin {
-        stdin: io::StdinLock<'a>,
-        offset: u64,
-    },
+    offset: Option<u64>,
 }
 
 impl Read for CheckfileReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         #[cfg(target_os = "macos")]
-        use std::os::fd::AsFd;
-        match self {
-            CheckfileReader::File(f) => f.read(buf),
-            CheckfileReader::Stdin(s) => s.read(buf),
-            #[cfg(target_os = "macos")]
-            CheckfileReader::PreadFile { file, offset } => file_end::pread_at(file.as_fd(), offset, buf),
-            #[cfg(target_os = "macos")]
-            CheckfileReader::PreadStdin { stdin, offset } => file_end::pread_at(stdin.as_fd(), offset, buf),
+        if let Some(ref mut offset) = self.offset {
+            use std::os::fd::AsFd;
+            let fd = match &self.source {
+                CheckfileSource::File(f) => f.as_fd(),
+                CheckfileSource::Stdin(s) => s.as_fd(),
+            };
+            return file_end::pread_at(fd, offset, buf);
+        }
+        match &mut self.source {
+            CheckfileSource::File(f) => f.read(buf),
+            CheckfileSource::Stdin(s) => s.read(buf),
         }
     }
 }
@@ -2059,29 +1978,23 @@ fn check_one_checkfile(path: &Path, args: &Args, stdin_ctx: &StdinContext, files
     let own: Option<StreamId>;
     let checkfile_is_stdin;
     let reader: CheckfileReader<'_> = match stdin_ctx.classify(path) {
-        InputRole::StdinDash => {
+        role @ (InputRole::StdinDash | InputRole::StdinStreamAlias) => {
             checkfile_is_stdin = true;
             let stdin_lock = stdin.lock();
             let meta = file_end::validate_byte_stream_fd(0)?;
             own = (meta.kind == file_end::FileKind::Stream).then_some(meta.id);
             #[cfg(target_os = "macos")]
-            if meta.kind == file_end::FileKind::Regular {
-                let start = file_end::current_fd_offset(stdin_lock.as_fd())?;
-                CheckfileReader::PreadStdin { stdin: stdin_lock, offset: start }
+            let offset = if role == InputRole::StdinDash && meta.kind == file_end::FileKind::Regular {
+                Some(file_end::current_fd_offset(stdin_lock.as_fd())?)
             } else {
-                CheckfileReader::Stdin(stdin_lock)
+                None
+            };
+            let _ = role;
+            CheckfileReader {
+                source: CheckfileSource::Stdin(stdin_lock),
+                #[cfg(target_os = "macos")]
+                offset,
             }
-            #[cfg(not(target_os = "macos"))]
-            {
-                CheckfileReader::Stdin(stdin_lock)
-            }
-        }
-        InputRole::StdinStreamAlias => {
-            checkfile_is_stdin = true;
-            let stdin_lock = stdin.lock();
-            let meta = file_end::validate_byte_stream_fd(0)?;
-            own = (meta.kind == file_end::FileKind::Stream).then_some(meta.id);
-            CheckfileReader::Stdin(stdin_lock)
         }
         #[cfg(target_os = "macos")]
         InputRole::DarwinRegularDevFd => {
@@ -2090,7 +2003,7 @@ fn check_one_checkfile(path: &Path, args: &Args, stdin_ctx: &StdinContext, files
             own = None;
             let file = File::open(path)?;
             let _ = file_end::validate_byte_stream_fd(file.as_raw_fd())?;
-            CheckfileReader::PreadFile { file, offset: 0 }
+            CheckfileReader { source: CheckfileSource::File(file), offset: Some(0) }
         }
         InputRole::Path => {
             use std::os::fd::AsRawFd;
@@ -2099,20 +2012,20 @@ fn check_one_checkfile(path: &Path, args: &Args, stdin_ctx: &StdinContext, files
             own = (meta.kind == file_end::FileKind::Stream).then_some(meta.id);
             checkfile_is_stdin = own.is_some() && own == stdin_ctx.stdin_stream_id();
             #[cfg(target_os = "macos")]
-            if meta.kind == file_end::FileKind::Regular {
+            let offset = if meta.kind == file_end::FileKind::Regular {
                 // On macOS, opening `/dev/fd/N` shares the underlying open
                 // file description offset (`fd(4)`). Reading a regular
                 // checkfile via positioned `pread` prevents any `-` or
                 // `/dev/fd/M` entry from advancing the parser cursor behind
                 // its back (#515).
-                let start = file_end::current_fd_offset(file.as_fd())?;
-                CheckfileReader::PreadFile { file, offset: start }
+                Some(file_end::current_fd_offset(file.as_fd())?)
             } else {
-                CheckfileReader::File(file)
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                CheckfileReader::File(file)
+                None
+            };
+            CheckfileReader {
+                source: CheckfileSource::File(file),
+                #[cfg(target_os = "macos")]
+                offset,
             }
         }
     };
@@ -2172,20 +2085,20 @@ fn check_one_checkfile(path: &Path, args: &Args, stdin_ctx: &StdinContext, files
 
             for entry in entries.drain(..) {
                 let ok = match entry {
-                    CheckBatchEntry::ParseErr(e) => {
+                    CheckRecord::ParseErr(e) => {
                         let _ = out.flush();
                         eprintln_safe!("{}: {}", NAME, e);
                         false
                     }
-                    CheckBatchEntry::Own(parsed) => {
+                    CheckRecord::Own(parsed) => {
                         let what = if checkfile_is_stdin { "standard input is the checkfile; it" } else { "this checkfile is a stream, and" };
-                        emit_checked_entry(parsed, Err(format_err!("{what} cannot also be a file to check")), args, out)?
+                        emit_checked_result(parsed.display_str(), parsed.expected_hash, Err(format_err!("{what} cannot also be a file to check")), args, out)?
                     }
-                    CheckBatchEntry::Stdin(parsed) => {
+                    CheckRecord::Stdin(parsed) => {
                         let res = hash_path_hash(args, &parsed.file_path, stdin_ctx, own);
-                        emit_checked_entry(parsed, res, args, out)?
+                        emit_checked_result(parsed.display_str(), parsed.expected_hash, res, args, out)?
                     }
-                    CheckBatchEntry::File { escaped_display, expected_hash, batch_idx } => {
+                    CheckRecord::File(BatchFile { escaped_display, expected_hash, batch_idx }) => {
                         let res = batch_results[batch_idx].take().expect("every batch path hashed");
                         let display = escaped_display.as_deref().unwrap_or_else(|| batch_paths[batch_idx].to_str().expect("checkfile paths are valid UTF-8"));
                         emit_checked_result(display, expected_hash, res, args, out)?
@@ -2203,7 +2116,7 @@ fn check_one_checkfile(path: &Path, args: &Args, stdin_ctx: &StdinContext, files
     #[cfg(target_os = "macos")]
     let seek_res = {
         let buffered = bufreader.buffer().len() as u64;
-        if let CheckfileReader::PreadStdin { stdin, offset } = bufreader.into_inner() {
+        if let CheckfileReader { source: CheckfileSource::Stdin(stdin), offset: Some(offset) } = bufreader.into_inner() {
             file_end::set_fd_offset(stdin.as_fd(), offset.saturating_sub(buffered))
         } else {
             Ok(())

@@ -72,15 +72,15 @@ CONTROLS = [
     (
         "a direct read reads once more for the file's end (#424)",
         "src/direct.rs",
-        "        return if more == 0 {\n            Ok(())\n        } else if more > 0 {\n            Err(Failure::Changed)\n        } else {\n            Err(Failure::Err(std::io::Error::last_os_error()))\n        };",
-        "        return Ok(());",
+        "    match unsafe { crate::file_end::pread_retry(opened.as_raw_fd(), &raw mut byte, 1, len as u64) } {\n        Ok(0) => Ok(()),\n        Ok(_) => Err(Failure::Changed),\n        Err(e) => Err(Failure::Err(e)),\n    }",
+        "    let _ = (&raw mut byte, opened, len);\n    Ok(())",
         "direct::test::a_file_read_directly_hashes_as_its_bytes_do",
     ),
     (
         "growing file during O_DIRECT discards stale mmap and streams to EOF (H2)",
         "src/main.rs",
-        "                        Err(direct::Failure::Changed) => {\n                            // The direct reader observed the file grew or shrank: discard\n                            // the stale mapping and stream the open descriptor to actual EOF.\n                            drop(permits);\n                            drop(map);\n                            let mut hasher = args.base_hasher.clone();\n                            let bytes_hashed = update_from_counted(&mut hasher, file)?;\n                            return Ok(HashRead { hash: hasher.finalize(), bytes_hashed, cursor_moved: true });\n                        }",
-        "                        Err(direct::Failure::Changed) => {}",
+        "                            if f.changed()? {\n                                // The direct reader observed the file grew or shrank: discard\n                                // the stale mapping and stream the open descriptor to actual EOF.\n                                drop(map);\n                                let mut hasher = args.base_hasher.clone();\n                                let bytes_hashed = update_from_counted(&mut hasher, file)?;\n                                return Ok(HashRead { hash: hasher.finalize(), bytes_hashed, cursor_moved: true });\n                            }",
+        "                            let _ = f.changed()?;",
         "unit_tests::hash_open_file_ex_streams_full_file_when_file_grows_during_direct_read",
     ),
     (
@@ -170,8 +170,8 @@ CONTROLS = [
     (
         "the file opened is the file hashed where there is no io_uring",
         "src/linux_pipe.rs",
-        "        } else {\n            let res = if direct_changed {\n                crate::hash_open_file_streaming_with_meta(args, file, meta)\n            } else {\n                crate::hash_open_file_with_meta(args, file, meta).map(|hr| hr.hash)\n            };\n            sink.put(i, res);\n        }\n",
-        "        } else {\n            drop(file);\n            let ctx = crate::file_end::StdinContext::current();\n            sink.put(i, crate::hash_path_hash(args, &paths[i], &ctx, forbidden));\n        }\n",
+        "            RingStream::Fallback { disable_ring } => {\n                retire_cold_ring = disable_ring;\n                let res = if direct_changed {\n                    crate::hash_open_file_streaming_with_meta(args, file, meta)\n                } else {\n                    crate::hash_open_file_with_meta(args, file, meta).map(|hr| hr.hash)\n                };\n                sink.put(i, res);\n            }",
+        "            RingStream::Fallback { disable_ring } => {\n                retire_cold_ring = disable_ring;\n                drop(file);\n                let ctx = crate::file_end::StdinContext::current();\n                sink.put(i, crate::hash_path_hash(args, &paths[i], &ctx, forbidden));\n            }",
         "linux_pipe::test::without_a_ring_the_file_opened_is_the_file_hashed",
     ),
 ]
