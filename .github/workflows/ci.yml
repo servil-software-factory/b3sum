@@ -68,9 +68,17 @@ jobs:
         run: cargo package --locked --no-verify
       - name: Safety controls (Linux)
         if: runner.os == 'Linux'
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           python3 tools/test_unsafe_reasons.py
           python3 tools/unsafe_reasons.py
+          python3 tools/counts.py --self-test
+          python3 tools/counts.py --enforce
+          if [ -n "$PR_BASE_SHA" ]; then
+            git fetch --no-tags --depth=1 origin "$PR_BASE_SHA"
+            python3 tools/counts.py --check "$PR_BASE_SHA"
+          fi
           python3 tools/b3sum_controls.py
       - name: Release artifact verification tests (Linux)
         if: runner.os == 'Linux'
