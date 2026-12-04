@@ -57,6 +57,10 @@ jobs:
         run: cargo clippy --locked --bins -- -D warnings
       - name: Test
         run: cargo nextest run --locked --release
+      - name: Clean-$HOME real-user CLI smoke test
+        run: |
+          cargo build --locked --release --bin b3sum
+          python3 tools/smoke_user_env.py target/release/b3sum
       - name: Debug locked build check
         run: cargo build --locked
       - name: Package check (crates.io dry-run)

@@ -136,7 +136,7 @@ Any path that memory-maps a file relies on the underlying file not being
 modified concurrently while `b3sum` hashes it (under Rust's memory model,
 external in-place writes into a live shared mapping violate the immutability
 contract of `&[u8]`, in addition to producing torn digests or `SIGBUS` on
-truncation). Pass `--no-mmap` whenever hashing live, untrusted, or potentially
+truncation). Pass `--no-mmap` whenever hashing live, external, or potentially
 changing files.
 
 How much of the file is hashed depends on how `b3sum` takes it in:
@@ -186,7 +186,7 @@ in-place overwrites.
 
 **How to hash files safely when writers may be active:**
 
-- Pass `--no-mmap` whenever hashing live, untrusted, or potentially changing
+- Pass `--no-mmap` whenever hashing live, external, or potentially changing
   files so truncation cannot trigger `SIGBUS` and concurrent writers cannot
   mutate a live shared mapping.
 - If you need a guaranteed point-in-time digest of a file on a live filesystem,
