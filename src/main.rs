@@ -85,12 +85,25 @@ struct Args {
 }
 
 fn print_and_exit(bytes: &[u8]) -> ! {
-    let mut stdout = io::stdout().lock();
-    if let Err(e) = stdout.write_all(bytes).and_then(|()| stdout.flush()) {
-        let _ = writeln!(io::stderr().lock(), "{NAME}: {e}");
-        std::process::exit(1);
+    let (_, res) = write_all_stdout(bytes);
+    if let Err(e) = res {
+        eprintln_safe!("{NAME}: {e}");
+        let _ = io::stderr().flush();
+        // Sound: ends the process immediately after reporting the stdout write error.
+        unsafe { libc::_exit(1) };
     }
-    std::process::exit(0);
+    // Sound: stdout was written and no further writes to fd 1 occur before `_exit`.
+    if unsafe { libc::close(1) } < 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            eprintln_safe!("{NAME}: {e}");
+            let _ = io::stderr().flush();
+            // Sound: ends the process after reporting the delayed stdout close error.
+            unsafe { libc::_exit(1) };
+        }
+    }
+    // Sound: ends the process cleanly after flushing stdout.
+    unsafe { libc::_exit(0) }
 }
 
 impl Args {
@@ -232,6 +245,7 @@ pub(crate) struct OutBuf {
     buf: Vec<u8>,
     poisoned: bool,
     flush_each_line: bool,
+    wrote_any: bool,
 }
 
 const OUT_BUF_CAP: usize = 32 * 1024;
@@ -239,7 +253,12 @@ const OUT_BUF_CAP: usize = 32 * 1024;
 impl OutBuf {
     fn new() -> Self {
         use std::io::IsTerminal as _;
-        Self { buf: Vec::with_capacity(OUT_BUF_CAP), poisoned: false, flush_each_line: io::stdout().is_terminal() }
+        Self { buf: Vec::with_capacity(OUT_BUF_CAP), poisoned: false, flush_each_line: io::stdout().is_terminal(), wrote_any: false }
+    }
+
+    #[inline]
+    fn wrote_any(&self) -> bool {
+        self.wrote_any
     }
 
     #[inline]
@@ -274,7 +293,10 @@ impl OutBuf {
         if self.buf.len() + bytes.len() > OUT_BUF_CAP {
             self.flush()?;
             if bytes.len() >= OUT_BUF_CAP {
-                let (_, res) = write_all_stdout(bytes);
+                let (written, res) = write_all_stdout(bytes);
+                if written > 0 {
+                    self.wrote_any = true;
+                }
                 if res.is_err() {
                     self.poisoned = true;
                 }
@@ -288,7 +310,10 @@ impl OutBuf {
     fn flush(&mut self) -> io::Result<()> {
         self.check_poison()?;
         if !self.buf.is_empty() {
-            let (_, res) = write_all_stdout(&self.buf);
+            let (written, res) = write_all_stdout(&self.buf);
+            if written > 0 {
+                self.wrote_any = true;
+            }
             self.buf.clear();
             if let Err(e) = res {
                 self.poisoned = true;
@@ -375,8 +400,6 @@ pub(crate) fn stdin_named_twice(paths: &[PathBuf], stdin_ctx: &StdinContext) -> 
     let mut stream_refs = 0usize;
     #[cfg(target_os = "macos")]
     let mut dash_refs = 0usize;
-    #[cfg(target_os = "macos")]
-    let mut darwin_dev_fd_refs = 0usize;
     for path in paths {
         match stdin_ctx.classify(path) {
             InputRole::StdinDash => {
@@ -389,15 +412,11 @@ pub(crate) fn stdin_named_twice(paths: &[PathBuf], stdin_ctx: &StdinContext) -> 
             InputRole::StdinStreamAlias => {
                 stream_refs += 1;
             }
-            #[cfg(target_os = "macos")]
-            InputRole::DarwinRegularDevFd => {
-                darwin_dev_fd_refs += 1;
-            }
             InputRole::Path => {}
         }
     }
     #[cfg(target_os = "macos")]
-    if dash_refs > 0 && darwin_dev_fd_refs > 0 {
+    if dash_refs > 0 && paths.len() > 1 {
         return true;
     }
     stream_refs > 1
@@ -411,15 +430,14 @@ enum OpenedInput {
     StdinStream,
     /// Standard input as a regular file at offset 0 (`b3sum < file`).
     StdinFile(File, file_end::FdMeta),
-    /// Darwin verified `/dev/fd/<N>` regular file read via `pread` from offset 0
-    /// without mutating the inherited open file description's shared offset.
-    #[cfg(target_os = "macos")]
-    DarwinRegularDevFd(File, file_end::FdMeta),
     /// Ordinary opened path with `fstat` metadata, validated.
     File(File, file_end::FdMeta),
 }
 
 fn open_input(args: &Args, path: &Path, stdin_ctx: &StdinContext, forbidden: Option<StreamId>, allow_stdin_file_fast_path: bool) -> err::Result<OpenedInput> {
+    if args.keyed() && stdin_ctx.is_stdin_alias_any_kind(path) {
+        bail!("Cannot open `-` in keyed mode");
+    }
     match stdin_ctx.classify(path) {
         role @ (InputRole::StdinDash | InputRole::StdinStreamAlias) => {
             if args.keyed() {
@@ -439,13 +457,6 @@ fn open_input(args: &Args, path: &Path, stdin_ctx: &StdinContext, forbidden: Opt
             file_end::validate_byte_stream_fd(0)?;
             Ok(OpenedInput::StdinStream)
         }
-        #[cfg(target_os = "macos")]
-        InputRole::DarwinRegularDevFd => {
-            use std::os::fd::AsRawFd;
-            let file = File::open(path)?;
-            let meta = file_end::validate_byte_stream_fd(file.as_raw_fd())?;
-            Ok(OpenedInput::DarwinRegularDevFd(file, meta))
-        }
         InputRole::Path => {
             let (file, meta) = file_end::open_checked(path, forbidden)?;
             Ok(OpenedInput::File(file, meta))
@@ -453,38 +464,12 @@ fn open_input(args: &Args, path: &Path, stdin_ctx: &StdinContext, forbidden: Opt
     }
 }
 
-/// Hash a Darwin verified `/dev/fd/<N>` regular file from offset 0 via
-/// positioned `pread` (never mutating the inherited open file description's
-/// shared offset).
-#[cfg(target_os = "macos")]
-fn hash_darwin_regular_dev_fd_hash(args: &Args, mut file: File, meta: file_end::FdMeta) -> err::Result<blake3::Hash> {
-    use std::os::fd::AsFd;
-    if meta.len < MAP_LEN as u64 {
-        let mut buf = Vec::with_capacity((usize::try_from(meta.len).expect("len < MAP_LEN") + 1).max(4096).min(SMALL_MEM_CAP + 1));
-        return Ok(file_end::finish_positioned_hash(args.mode, &mut file, &mut buf)?.hash);
-    }
-    if let Ok(len) = usize::try_from(meta.len)
-        && len >= MAP_LEN
-        && let Some(map) = args.map(&file, meta.len)
-    {
-        if resident(&map) {
-            let h = hash_slice_32(args.mode, &map);
-            hold(map);
-            return Ok(h);
-        }
-        drop(map);
-    }
-    let mut hasher = args.base_hasher.clone();
-    update_from(&mut hasher, file_end::PreadReader::new(file.as_fd(), 0))?;
-    Ok(hasher.finalize())
-}
-
 /// Fast standard-mode (`seek == 0 && len <= 32`) single-path hasher.
 pub(crate) fn hash_path_hash(args: &Args, path: &Path, stdin_ctx: &StdinContext, forbidden: Option<StreamId>) -> err::Result<blake3::Hash> {
     match open_input(args, path, stdin_ctx, forbidden, true)? {
         OpenedInput::StdinStream => {
             let mut hasher = args.base_hasher.clone();
-            update_from(&mut hasher, io::stdin())?;
+            update_from(&mut hasher, file_end::RawStdin::new())?;
             Ok(hasher.finalize())
         }
         OpenedInput::StdinFile(file, meta) => {
@@ -500,8 +485,6 @@ pub(crate) fn hash_path_hash(args: &Args, path: &Path, stdin_ctx: &StdinContext,
             }
             Ok(hr.hash)
         }
-        #[cfg(target_os = "macos")]
-        OpenedInput::DarwinRegularDevFd(file, meta) => hash_darwin_regular_dev_fd_hash(args, file, meta),
         OpenedInput::File(file, meta) => Ok(hash_open_file_with_meta(args, file, meta)?.hash),
     }
 }
@@ -513,6 +496,7 @@ pub(crate) fn hash_path_hash(args: &Args, path: &Path, stdin_ctx: &StdinContext,
 /// unless needed, returning the already-queried [`file_end::FdMeta`].
 fn stdin_file() -> Option<(File, file_end::FdMeta)> {
     use std::os::fd::AsFd;
+    file_end::ensure_readable_fd(0).ok()?;
     let meta = file_end::fstat_fd(0).ok()?;
     if !meta.is_file() {
         return None;
@@ -565,6 +549,16 @@ pub(crate) fn hash_open_file_with_meta(args: &Args, mut file: File, fd_meta: fil
         let size = fd_meta.len;
         if size < MAP_LEN as u64 {
             let cap = (usize::try_from(size).expect("size < MAP_LEN") + 1).max(4096).min(SMALL_MEM_CAP + 1);
+            // On macOS, ANY named regular file (including a local symlink to
+            // `/dev/fd/N`, whose `open` shares the inherited open-file offset
+            // via `fd(4)`) must read from byte 0 via positioned `pread` so it
+            // neither hashes a suffix nor moves a parent's cursor.
+            #[cfg(target_os = "macos")]
+            {
+                let mut buf = Vec::with_capacity(cap);
+                return Ok(file_end::finish_positioned_hash(args.mode, &mut file, &mut buf)?);
+            }
+            #[cfg(not(target_os = "macos"))]
             return Ok(file_end::hash_small_sequential(args.mode, &mut file, cap)?);
         }
 
@@ -650,6 +644,12 @@ pub(crate) fn hash_open_file_with_meta(args: &Args, mut file: File, fd_meta: fil
     }
 
     let mut hasher = args.base_hasher.clone();
+    #[cfg(target_os = "macos")]
+    if fd_meta.is_file() {
+        use std::os::fd::AsFd;
+        let bytes_hashed = update_from_counted(&mut hasher, file_end::PreadReader::new(file.as_fd(), 0))?;
+        return Ok(HashRead { hash: hasher.finalize(), bytes_hashed, cursor_moved: false });
+    }
     let bytes_hashed = update_from_counted(&mut hasher, file)?;
     Ok(HashRead { hash: hasher.finalize(), bytes_hashed, cursor_moved: true })
 }
@@ -658,22 +658,26 @@ fn hash_path(args: &Args, path: &Path, stdin_ctx: &StdinContext) -> err::Result<
     let mut hasher = args.base_hasher.clone();
     match open_input(args, path, stdin_ctx, None, false)? {
         OpenedInput::StdinStream | OpenedInput::StdinFile(..) => {
-            update_from(&mut hasher, io::stdin())?;
+            update_from(&mut hasher, file_end::RawStdin::new())?;
         }
-        #[cfg(target_os = "macos")]
-        OpenedInput::DarwinRegularDevFd(file, meta) => {
-            use std::os::fd::AsFd;
-            if meta.len >= MAP_LEN as u64
-                && let Some(map) = args.map(&file, meta.len)
-                && resident(&map)
-            {
-                update(&mut hasher, &map);
-                hold(map);
-            } else {
-                update_from(&mut hasher, file_end::PreadReader::new(file.as_fd(), 0))?;
-            }
-        }
+        #[allow(unused_mut)]
         OpenedInput::File(mut file, fd_meta) => {
+            #[cfg(target_os = "macos")]
+            if fd_meta.is_file() {
+                use std::os::fd::AsFd;
+                if fd_meta.len >= MAP_LEN as u64
+                    && let Some(map) = mapped(args, &file, fd_meta.len)
+                {
+                    drop(file);
+                    update(&mut hasher, &map);
+                    hold(map);
+                } else {
+                    update_from(&mut hasher, file_end::PreadReader::new(file.as_fd(), 0))?;
+                }
+            } else {
+                update_from(&mut hasher, file)?;
+            }
+            #[cfg(not(target_os = "macos"))]
             if fd_meta.is_file() && fd_meta.len < MAP_LEN as u64 {
                 let mut buf = Vec::new();
                 let reached_eof =
@@ -685,6 +689,7 @@ fn hash_path(args: &Args, path: &Path, stdin_ctx: &StdinContext) -> err::Result<
             } else if fd_meta.is_file()
                 && let Some(map) = mapped(args, &file, fd_meta.len)
             {
+                drop(file);
                 update(&mut hasher, &map);
                 hold(map);
             } else {
@@ -697,8 +702,10 @@ fn hash_path(args: &Args, path: &Path, stdin_ctx: &StdinContext) -> err::Result<
     Ok(output_reader)
 }
 
-const HOLD_PAGES: u64 = 1 << 18;
-static HELD_PAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const HOLD_BYTES: u64 = 1 << 30;
+const HOLD_MAPS: usize = 2048;
+static HELD_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HELD_MAPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Cached OS virtual memory page size, validated positive once.
 pub(crate) fn page_size() -> usize {
@@ -713,20 +720,25 @@ pub(crate) fn page_size() -> usize {
 pub(crate) fn hold(map: mmap::Mmap) {
     use std::sync::atomic::Ordering;
     let page = page_size() as u64;
-    let pages = (map.len() as u64).div_ceil(page);
-    if HELD_PAGES.fetch_add(pages, Ordering::Relaxed) + pages <= HOLD_PAGES {
-        std::mem::forget(map);
-    } else {
-        HELD_PAGES.fetch_sub(pages, Ordering::Relaxed);
+    let bytes = (map.len() as u64).div_ceil(page).saturating_mul(page);
+    if HELD_MAPS.fetch_add(1, Ordering::Relaxed) + 1 <= HOLD_MAPS {
+        if HELD_BYTES.fetch_add(bytes, Ordering::Relaxed).saturating_add(bytes) <= HOLD_BYTES {
+            std::mem::forget(map);
+            return;
+        }
+        HELD_BYTES.fetch_sub(bytes, Ordering::Relaxed);
     }
+    HELD_MAPS.fetch_sub(1, Ordering::Relaxed);
 }
 
-/// Reserve all but `remaining_pages` of `HOLD_PAGES` in tests without mapping
+/// Reserve all but `remaining_pages` of the hold budget in tests without mapping
 /// a multi-GiB sparse filler (`RLIMIT_AS`-safe on 4 KiB and 64 KiB kernels; #568).
 #[cfg(test)]
 pub(crate) fn set_hold_budget_remaining_for_test(remaining_pages: u64) {
-    assert!(remaining_pages <= HOLD_PAGES);
-    HELD_PAGES.store(HOLD_PAGES - remaining_pages, std::sync::atomic::Ordering::Relaxed);
+    let remain_bytes = remaining_pages.saturating_mul(page_size() as u64);
+    assert!(remain_bytes <= HOLD_BYTES);
+    HELD_BYTES.store(HOLD_BYTES - remain_bytes, std::sync::atomic::Ordering::Relaxed);
+    HELD_MAPS.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The files this process has mapped (`Args::map`). Atomic so multi-threaded
@@ -1076,36 +1088,57 @@ pub(crate) fn update_from_counted(hasher: &mut blake3::convenience::Hasher, mut 
             }
         }
         let second = bufs.second.get_or_insert_with(|| vec![0; STREAM_PIECE]);
-        std::thread::scope(|scope| {
+        let spawned = std::thread::scope(|scope| {
             let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<&mut [u8]>(1);
             let (full_tx, full_rx) = std::sync::mpsc::sync_channel::<(&mut [u8], io::Result<(usize, bool)>)>(1);
-            let reader = &mut reader;
-            scope.spawn(move || {
-                for buffer in free_rx {
-                    let read = fill(reader, buffer);
-                    let last = !matches!(read, Ok((_, false)));
-                    if full_tx.send((buffer, read)).is_err() || last {
-                        break;
+            let reader_ref = &mut reader;
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    for buffer in free_rx {
+                        let read = fill(reader_ref, buffer);
+                        let last = !matches!(read, Ok((_, false)));
+                        if full_tx.send((buffer, read)).is_err() || last {
+                            break;
+                        }
                     }
-                }
-            });
+                })
+                .is_err()
+            {
+                return None;
+            }
             free_tx.send(&mut second[..]).expect("the reader waits for a buffer");
             let mut current: &mut [u8] = &mut first[..];
             let mut cur_len = len;
             loop {
                 update(hasher, &current[..cur_len]);
                 let (next, read) = full_rx.recv().expect("the reader sends every piece");
-                let (next_len, next_eof) = read?;
+                let (next_len, next_eof) = match read {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(e)),
+                };
                 total += next_len as u64;
                 if next_eof {
                     update(hasher, &next[..next_len]);
-                    return Ok(total);
+                    return Some(Ok(total));
                 }
                 free_tx.send(current).expect("the reader waits for a buffer");
                 current = next;
                 cur_len = next_len;
             }
-        })
+        });
+        match spawned {
+            Some(res) => res,
+            None => loop {
+                update(hasher, &first[..len]);
+                let (next_len, next_eof) = fill(&mut reader, first)?;
+                total += next_len as u64;
+                if next_eof {
+                    update(hasher, &first[..next_len]);
+                    return Ok(total);
+                }
+                len = next_len;
+            },
+        }
     })
 }
 
@@ -1187,7 +1220,7 @@ fn print_output(output: blake3::OutputReader, path: &Path, args: &Args, out: &mu
 fn read_key_from_stdin() -> err::Result<[u8; blake3::KEY_LEN]> {
     file_end::validate_byte_stream_fd(0)?;
     let mut bytes = Vec::with_capacity(blake3::KEY_LEN + 1);
-    let n = std::io::stdin().lock().take(blake3::KEY_LEN as u64 + 1).read_to_end(&mut bytes)?;
+    let n = file_end::RawStdin::new().take(blake3::KEY_LEN as u64 + 1).read_to_end(&mut bytes)?;
     if n < blake3::KEY_LEN {
         bail!("expected {} key bytes from stdin, found {}", blake3::KEY_LEN, n,)
     } else if n > blake3::KEY_LEN {
@@ -1342,7 +1375,7 @@ fn hash_paths_32(
     }
 
     let total = threads().get();
-    let threads = file_worker_cap(args, total).min(paths.len());
+    let threads = file_end::cap_file_workers(file_worker_cap(args, total).min(paths.len()), 2, 4);
     let _file_threads_guard = args.num_threads.map(|_| FileThreadsGuard::enter(threads));
     run_ordered_collector(paths.len(), threads, |i| hash_path_hash(args, &paths[i], stdin_ctx, forbidden), on_ordered);
 }
@@ -1419,9 +1452,14 @@ pub(crate) fn run_ordered_workers<O: Send>(
                 break;
             }
             let (next, done_tx, worker) = (&next, done_tx.clone(), &worker);
-            scope.spawn(move || {
-                worker(next, &mut |i, output| done_tx.send((i, output)).is_ok());
-            });
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    worker(next, &mut |i, output| done_tx.send((i, output)).is_ok());
+                })
+                .is_err()
+            {
+                break;
+            }
         }
         drop(done_tx);
 
@@ -1490,13 +1528,37 @@ pub(crate) fn run_ordered_collector_inner<O: Send>(
 /// would wait with them.
 const OUTBOARD_WRITERS: usize = 2;
 
+/// Escape control characters (newlines, carriage returns, ESC, DEL, etc.) in
+/// stderr diagnostic paths so a hostile filename cannot forge additional log
+/// lines or inject terminal control sequences.
+fn sanitize_diag_path(path: &Path) -> std::borrow::Cow<'_, str> {
+    let raw = path.to_string_lossy();
+    if !raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return raw;
+    }
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c == '\x7f' => {
+                use core::fmt::Write as _;
+                let _ = write!(out, "\\x{:02x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// Record one operand failure, flush buffered stdout before writing the
 /// diagnostic to stderr, and return `false` if stdout is now poisoned (caller
 /// must stop). Shared by every operand driver.
 fn report_failure(path: &Path, err: impl core::fmt::Display, out: &mut OutBuf, failed: &mut u64) -> bool {
     *failed = failed.saturating_add(1);
     let _ = out.flush();
-    eprintln_safe!("{}: {}: {}", NAME, path.to_string_lossy(), err);
+    eprintln_safe!("{}: {}: {}", NAME, sanitize_diag_path(path), err);
     !out.is_poisoned()
 }
 
@@ -1571,7 +1633,7 @@ fn outboard_inputs(args: &Args, dir: &Path, stdin_ctx: &StdinContext, out: &mut 
         return run_outboard_sequential(args, dir, stdin_ctx, None, out);
     }
     let total = threads().get();
-    let workers = file_worker_cap(args, total).min(paths.len());
+    let workers = file_end::cap_file_workers(file_worker_cap(args, total).min(paths.len()), 2, OUTBOARD_WRITERS + 4);
     if workers <= 1 {
         return run_outboard_sequential(args, dir, stdin_ctx, Some(1), out);
     }
@@ -1589,62 +1651,86 @@ fn outboard_inputs(args: &Args, dir: &Path, stdin_ctx: &StdinContext, out: &mut 
     let (done_tx, done_rx) = mpsc::channel::<(usize, err::Result<blake3::Hash>)>();
     let (made, spare) = (Mutex::new(made), Mutex::new(spare));
     let mut failed = 0u64;
+    let mut fallback_sequential = false;
     std::thread::scope(|scope| {
+        let mut spawned_writers = 0usize;
         for _ in 0..OUTBOARD_WRITERS {
             let done_tx = done_tx.clone();
             let to_workers = to_workers.clone();
             let made = &made;
             let canceled = &canceled;
-            scope.spawn(move || {
-                loop {
-                    let next_item = made.lock().unwrap().recv();
-                    let Ok((i, hash, nodes)) = next_item else { break };
-                    if canceled.load(Ordering::Relaxed) {
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    loop {
+                        let next_item = made.lock().unwrap().recv();
+                        let Ok((i, hash, nodes)) = next_item else { break };
+                        if canceled.load(Ordering::Relaxed) {
+                            let _ = to_workers.send(nodes);
+                            continue;
+                        }
+                        let res = outboard::write_in(dir, &hash, &nodes).map(|()| hash).map_err(Into::into);
                         let _ = to_workers.send(nodes);
-                        continue;
+                        let _ = done_tx.send((i, res));
                     }
-                    let res = outboard::write_in(dir, &hash, &nodes).map(|()| hash).map_err(Into::into);
-                    let _ = to_workers.send(nodes);
-                    let _ = done_tx.send((i, res));
-                }
-            });
+                })
+                .is_ok()
+            {
+                spawned_writers += 1;
+            } else {
+                break;
+            }
         }
-        for _ in 0..workers {
-            let to_writers = to_writers.clone();
-            let done_tx = done_tx.clone();
-            let next = &next;
-            let spare = &spare;
-            let canceled = &canceled;
-            scope.spawn(move || {
-                let mut rooms = outboard::Rooms::new();
-                let mut nodes = Vec::new();
-                loop {
-                    if canceled.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(path) = paths.get(i) else { break };
-                    nodes.clear();
-                    let hashed = outboard_of(args, path, stdin_ctx, Some(in_a_file), &mut rooms, &mut nodes);
-                    if canceled.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    // An empty outboard (a file of one chunk group or less) is no
-                    // file: there is nothing in it to read, and creating a file
-                    // costs more than hashing a short one.
-                    if let Ok(hash) = &hashed
-                        && !nodes.is_empty()
-                    {
-                        let _ = to_writers.send((i, *hash, core::mem::take(&mut nodes)));
-                        nodes = spare.lock().unwrap().try_recv().unwrap_or_default();
-                    } else if done_tx.send((i, hashed)).is_err() {
-                        break;
-                    }
+        let mut spawned_workers = 0usize;
+        if spawned_writers > 0 {
+            for _ in 0..workers {
+                let to_writers = to_writers.clone();
+                let done_tx = done_tx.clone();
+                let next = &next;
+                let spare = &spare;
+                let canceled = &canceled;
+                if std::thread::Builder::new()
+                    .spawn_scoped(scope, move || {
+                        let mut rooms = outboard::Rooms::new();
+                        let mut nodes = Vec::new();
+                        loop {
+                            if canceled.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(path) = paths.get(i) else { break };
+                            nodes.clear();
+                            let hashed = outboard_of(args, path, stdin_ctx, Some(in_a_file), &mut rooms, &mut nodes);
+                            if canceled.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            // An empty outboard (a file of one chunk group or less) is no
+                            // file: there is nothing in it to read, and creating a file
+                            // costs more than hashing a short one.
+                            if let Ok(hash) = &hashed
+                                && !nodes.is_empty()
+                            {
+                                let _ = to_writers.send((i, *hash, core::mem::take(&mut nodes)));
+                                nodes = spare.lock().unwrap().try_recv().unwrap_or_default();
+                            } else if done_tx.send((i, hashed)).is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .is_ok()
+                {
+                    spawned_workers += 1;
+                } else {
+                    break;
                 }
-            });
+            }
         }
         drop(to_writers);
         drop(done_tx);
+
+        if spawned_writers == 0 || spawned_workers == 0 {
+            fallback_sequential = true;
+            return;
+        }
 
         let mut collector = OrderedCollector::new(paths.len());
         let mut on_ordered = emit_ordered(args, out, &mut failed, print_hash_output);
@@ -1659,6 +1745,18 @@ fn outboard_inputs(args: &Args, dir: &Path, stdin_ctx: &StdinContext, out: &mut 
         drop(done_rx);
         collector.finish("outboard collector");
     });
+    if fallback_sequential {
+        let mut rooms = outboard::Rooms::new();
+        let mut nodes = Vec::new();
+        return run_sequential(paths, out, |path, out| {
+            nodes.clear();
+            let hash = outboard_of(args, path, stdin_ctx, Some(1), &mut rooms, &mut nodes)?;
+            if !nodes.is_empty() {
+                outboard::write_in(dir, &hash, &nodes)?;
+            }
+            print_hash_output(hash, path, args, out)
+        });
+    }
     failed
 }
 
@@ -1682,26 +1780,27 @@ fn outboard_of(
     let resolve_threads = || in_a_file.unwrap_or_else(|| threads().get());
     let (mut file, fd_meta) = match open_input(args, path, stdin_ctx, None, false)? {
         OpenedInput::StdinStream | OpenedInput::StdinFile(..) => {
-            return Ok(outboard::outboard_from_reader(mode, &mut io::stdin().lock(), &mut rooms.cvs, nodes)?);
-        }
-        #[cfg(target_os = "macos")]
-        OpenedInput::DarwinRegularDevFd(file, meta) => {
-            use std::os::fd::AsFd;
-            if meta.len >= MAP_LEN as u64
-                && let Some(map) = args.map(&file, meta.len)
-            {
-                let hash = outboard::outboard(mode, &map, resolve_threads(), &mut rooms.cvs, nodes);
-                hold(map);
-                return Ok(hash);
-            }
-            return Ok(outboard::outboard_from_reader(mode, &mut file_end::PreadReader::new(file.as_fd(), 0), &mut rooms.cvs, nodes)?);
+            return Ok(outboard::outboard_from_reader(mode, &mut file_end::RawStdin::new(), &mut rooms.cvs, nodes)?);
         }
         OpenedInput::File(file, meta) => (file, meta),
     };
+    #[cfg(target_os = "macos")]
+    if fd_meta.is_file() {
+        use std::os::fd::AsFd;
+        if fd_meta.len >= MAP_LEN as u64
+            && let Some(map) = args.map(&file, fd_meta.len)
+        {
+            drop(file);
+            let hash = outboard::outboard(mode, &map, resolve_threads(), &mut rooms.cvs, nodes)?;
+            hold(map);
+            return Ok(hash);
+        }
+        return Ok(outboard::outboard_from_reader(mode, &mut file_end::PreadReader::new(file.as_fd(), 0), &mut rooms.cvs, nodes)?);
+    }
     if fd_meta.is_file() && fd_meta.len < MAP_LEN as u64 {
         if file_end::read_sequential_capped_seeded(&mut file, usize::try_from(fd_meta.len).expect("len < MAP_LEN"), MAP_LEN, bytes)? {
             let t = if bytes.len() <= outboard::GROUP { 1 } else { resolve_threads() };
-            return Ok(outboard::outboard(mode, bytes, t, &mut rooms.cvs, nodes));
+            return Ok(outboard::outboard(mode, bytes, t, &mut rooms.cvs, nodes)?);
         }
         let mut combined = io::Cursor::new(&bytes[..]).chain(&mut file);
         return Ok(outboard::outboard_from_reader(mode, &mut combined, &mut rooms.cvs, nodes)?);
@@ -1719,7 +1818,8 @@ fn outboard_of(
         if fd_meta.len > 0
             && let Some(map) = args.map(&file, fd_meta.len)
         {
-            let hash = outboard::outboard(mode, &map, resolve_threads(), &mut rooms.cvs, nodes);
+            drop(file);
+            let hash = outboard::outboard(mode, &map, resolve_threads(), &mut rooms.cvs, nodes)?;
             hold(map);
             return Ok(hash);
         }
@@ -1759,7 +1859,7 @@ fn hash_inputs(args: &Args, stdin_ctx: &StdinContext, out: &mut OutBuf) -> u64 {
     }
 
     let total = threads().get();
-    let worker_threads = file_worker_cap(args, total).min(args.file_args.len());
+    let worker_threads = file_end::cap_file_workers(file_worker_cap(args, total).min(args.file_args.len()), 1, 4);
     let _file_threads_guard = args.num_threads.map(|_| FileThreadsGuard::enter(worker_threads));
     if worker_threads <= 1 {
         return run_xof_sequential(args, stdin_ctx, out);
@@ -1923,6 +2023,14 @@ fn collect_check_batch(
                 }
             }
         };
+        // Stdin records act as ordering barriers so a later named FIFO in the
+        // same batch is never opened before stdin has been consumed (preventing
+        // single-producer stdin->FIFO deadlocks even under `--num-threads 1`).
+        let is_stdin_rec = matches!(rec, CheckRecord::Stdin(_));
+        if is_stdin_rec && !entries.is_empty() {
+            *pending = Some(rec);
+            return Ok(false);
+        }
         let rec_bytes = rec.retained_bytes();
         if !entries.is_empty() && retained_bytes.saturating_add(rec_bytes) > max_batch_bytes {
             *pending = Some(rec);
@@ -1934,24 +2042,27 @@ fn collect_check_batch(
             batch_paths.push(parsed.file_path);
             BatchFile { escaped_display: parsed.escaped_display, expected_hash: parsed.expected_hash, batch_idx }
         }));
+        if is_stdin_rec {
+            return Ok(false);
+        }
     }
     Ok(false)
 }
 
-enum CheckfileSource<'a> {
+enum CheckfileSource {
     File(File),
-    Stdin(io::StdinLock<'a>),
+    Stdin(file_end::RawStdin),
 }
 
 /// Owning reader for a checkfile source, binding every positioned `pread`
 /// reader to the lifetime of its open descriptor instead of a raw fd.
-struct CheckfileReader<'a> {
-    source: CheckfileSource<'a>,
+struct CheckfileReader {
+    source: CheckfileSource,
     #[cfg(target_os = "macos")]
     offset: Option<u64>,
 }
 
-impl Read for CheckfileReader<'_> {
+impl Read for CheckfileReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         #[cfg(target_os = "macos")]
         if let Some(ref mut offset) = self.offset {
@@ -1974,54 +2085,38 @@ fn check_one_checkfile(path: &Path, args: &Args, stdin_ctx: &StdinContext, files
     use std::os::fd::AsFd;
     const CHECK_CHUNK: usize = 4096;
 
-    let stdin = io::stdin();
     let own: Option<StreamId>;
     let checkfile_is_stdin;
-    let reader: CheckfileReader<'_> = match stdin_ctx.classify(path) {
+    let reader: CheckfileReader = match stdin_ctx.classify(path) {
         role @ (InputRole::StdinDash | InputRole::StdinStreamAlias) => {
             checkfile_is_stdin = true;
-            let stdin_lock = stdin.lock();
+            let stdin_reader = file_end::RawStdin::new();
             let meta = file_end::validate_byte_stream_fd(0)?;
             own = (meta.kind == file_end::FileKind::Stream).then_some(meta.id);
             #[cfg(target_os = "macos")]
             let offset = if role == InputRole::StdinDash && meta.kind == file_end::FileKind::Regular {
-                Some(file_end::current_fd_offset(stdin_lock.as_fd())?)
+                Some(file_end::current_fd_offset(stdin_reader.as_fd())?)
             } else {
                 None
             };
             let _ = role;
             CheckfileReader {
-                source: CheckfileSource::Stdin(stdin_lock),
+                source: CheckfileSource::Stdin(stdin_reader),
                 #[cfg(target_os = "macos")]
                 offset,
             }
         }
-        #[cfg(target_os = "macos")]
-        InputRole::DarwinRegularDevFd => {
-            use std::os::fd::AsRawFd;
-            checkfile_is_stdin = false;
-            own = None;
-            let file = File::open(path)?;
-            let _ = file_end::validate_byte_stream_fd(file.as_raw_fd())?;
-            CheckfileReader { source: CheckfileSource::File(file), offset: Some(0) }
-        }
         InputRole::Path => {
             use std::os::fd::AsRawFd;
-            let file = File::open(path)?;
+            let file = file_end::open_with_ring_eviction(|| File::open(path))?;
             let meta = file_end::validate_byte_stream_fd(file.as_raw_fd())?;
             own = (meta.kind == file_end::FileKind::Stream).then_some(meta.id);
             checkfile_is_stdin = own.is_some() && own == stdin_ctx.stdin_stream_id();
+            // On macOS, ANY named regular checkfile (including a local symlink
+            // to `/dev/fd/N`) reads from byte 0 via positioned `pread` so it
+            // neither skips earlier records nor advances a shared parent cursor.
             #[cfg(target_os = "macos")]
-            let offset = if meta.kind == file_end::FileKind::Regular {
-                // On macOS, opening `/dev/fd/N` shares the underlying open
-                // file description offset (`fd(4)`). Reading a regular
-                // checkfile via positioned `pread` prevents any `-` or
-                // `/dev/fd/M` entry from advancing the parser cursor behind
-                // its back (#515).
-                Some(file_end::current_fd_offset(file.as_fd())?)
-            } else {
-                None
-            };
+            let offset = if meta.kind == file_end::FileKind::Regular { Some(0) } else { None };
             CheckfileReader {
                 source: CheckfileSource::File(file),
                 #[cfg(target_os = "macos")]
@@ -2125,25 +2220,49 @@ fn check_one_checkfile(path: &Path, args: &Args, stdin_ctx: &StdinContext, files
     loop_res?;
     #[cfg(target_os = "macos")]
     seek_res?;
-    ensure!(saw_line, "{}: no checksum entries", path.display());
+    ensure!(saw_line, "no checksum entries");
     Ok(())
 }
 
 fn explain_sigbus() {
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     extern "C" fn on_sigbus(_: libc::c_int) {
         if !SAID.swap(true, std::sync::atomic::Ordering::SeqCst) {
             const MESSAGE: &[u8] = b"b3sum: a bus error while reading a mapped file; most likely another program truncated it, so no digest of it would be right. Hash the files again once nothing writes to them.\n";
             file_end::write_fatal_best_effort(MESSAGE);
+            DONE.store(true, std::sync::atomic::Ordering::Release);
+        } else {
+            // Bounded wait so sibling worker threads faulting concurrently do
+            // not call `_exit(1)` before the winning thread finishes writing
+            // the non-blocking diagnostic to stderr.
+            for _ in 0..50_000_000u32 {
+                if DONE.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
         }
         // Sound: `_exit` is async-signal-safe; terminate immediately without
         // blocking on stderr or waiting in `pause()` for another handler.
         unsafe { libc::_exit(1) };
     }
-    let handler: extern "C" fn(libc::c_int) = on_sigbus;
-    // Sound: the handler makes only calls a signal handler may make, and
-    // SIGBUS is this program's to handle.
-    unsafe { libc::signal(libc::SIGBUS, handler as libc::sighandler_t) };
+    // Sound: install `on_sigbus` with `sigaction`, masking `SIGPIPE`/`SIGTTOU`
+    // while the fatal diagnostic runs, and unblock `SIGBUS` in case a parent
+    // inherited a blocked mask so synchronous mapping faults reach the handler.
+    unsafe {
+        let mut sa: libc::sigaction = core::mem::zeroed();
+        sa.sa_sigaction = (on_sigbus as extern "C" fn(libc::c_int)) as usize;
+        let _ = libc::sigemptyset(&mut sa.sa_mask);
+        let _ = libc::sigaddset(&mut sa.sa_mask, libc::SIGPIPE);
+        let _ = libc::sigaddset(&mut sa.sa_mask, libc::SIGTTOU);
+        let _ = libc::sigaction(libc::SIGBUS, &sa, core::ptr::null_mut());
+
+        let mut unblock = core::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        if libc::sigemptyset(unblock.as_mut_ptr()) == 0 && libc::sigaddset(unblock.as_mut_ptr(), libc::SIGBUS) == 0 {
+            let _ = libc::sigprocmask(libc::SIG_UNBLOCK, unblock.as_ptr(), core::ptr::null_mut());
+        }
+    }
 }
 
 fn main() -> err::Result<()> {
@@ -2157,21 +2276,41 @@ fn main() -> err::Result<()> {
     let stdin_ctx = StdinContext::current();
     let mut out = OutBuf::new();
     let mut files_failed = 0u64;
+    let mut checkfiles_failed = 0u64;
     if args.check() {
         for path in &args.file_args {
             if let Err(e) = check_one_checkfile(path, &args, &stdin_ctx, &mut files_failed, &mut out) {
                 let _ = out.flush();
-                return Err(e);
+                if out.is_poisoned() {
+                    return Err(e);
+                }
+                if !report_failure(path, e, &mut out, &mut checkfiles_failed) {
+                    return Err(format_err!("stdout write failed"));
+                }
             }
         }
     } else {
         files_failed = hash_inputs(&args, &stdin_ctx, &mut out);
     }
-    out.flush()?;
+    if !out.is_poisoned() {
+        out.flush()?;
+    }
     if args.check() && files_failed > 0 {
         eprintln_safe!("{}: WARNING: {} computed checksum{} did NOT match", NAME, files_failed, if files_failed == 1 { "" } else { "s" },);
     }
-    let status = if files_failed > 0 { 1 } else { 0 };
+    let mut status = if files_failed > 0 || checkfiles_failed > 0 { 1 } else { 0 };
+    if status == 0 && out.wrote_any() {
+        // Sound: stdout has been flushed and no further writes to fd 1 occur
+        // before `_exit`; checking `close(1)` surfaces delayed regular-file or
+        // network-filesystem writeback/quota errors.
+        if unsafe { libc::close(1) } < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                eprintln_safe!("{NAME}: {err}");
+                status = 1;
+            }
+        }
+    }
     use std::io::Write;
     let _ = std::io::stderr().flush();
     // Sound: ends the process; standard output and error were flushed above.
@@ -2233,7 +2372,7 @@ mod test {
         // Under cargo-nextest stdout is redirected to a pipe (not a terminal):
         // OutBuf must keep line bytes buffered across finish_line() until
         // OUT_BUF_CAP or explicit flush(), preserving piped batching (#465).
-        let mut out = crate::OutBuf { buf: Vec::with_capacity(crate::OUT_BUF_CAP), poisoned: false, flush_each_line: false };
+        let mut out = crate::OutBuf { buf: Vec::with_capacity(crate::OUT_BUF_CAP), poisoned: false, flush_each_line: false, wrote_any: false };
         assert!(!out.is_line_flushed());
         out.write_bytes(b"abc  file\n").unwrap();
         out.finish_line().unwrap();

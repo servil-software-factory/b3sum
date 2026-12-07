@@ -476,8 +476,9 @@ fn record_oriented_sockets_and_packet_pipes_are_rejected() {
         assert_eq!((n, eof), (1, false));
         assert_eq!(r.calls, 1);
     }
-    // On macOS, `/dev/fd/<N>` for a nonzero regular descriptor positioned past
-    // offset 0 must hash the full file from offset 0 without moving the fd's cursor.
+    // On macOS, `/dev/fd/<N>` — AND a local symlink to `/dev/fd/<N>` — for a
+    // nonzero regular descriptor positioned past offset 0 must hash the full
+    // file from offset 0 without moving the fd's cursor.
     #[cfg(target_os = "macos")]
     {
         use std::io::{Seek, SeekFrom};
@@ -488,13 +489,16 @@ fn record_oriented_sockets_and_packet_pipes_are_rejected() {
         let mut f = std::fs::File::open(&path).unwrap();
         f.seek(SeekFrom::Start(1)).unwrap();
         let fd_path = std::path::PathBuf::from(format!("/dev/fd/{}", f.as_raw_fd()));
+        let link_path = dir.path().join("link-to-fd");
+        std::os::unix::fs::symlink(&fd_path, &link_path).unwrap();
         let stdin_ctx = crate::file_end::StdinContext::current();
-        assert_eq!(stdin_ctx.classify(&fd_path), crate::file_end::InputRole::DarwinRegularDevFd);
         let args = crate::Args::for_test_plain(Vec::new());
-        let got = crate::hash_path_hash(&args, &fd_path, &stdin_ctx, None).unwrap();
         blake3::initialize();
-        assert_eq!(got, blake3::convenience::hash(b"abc"), "/dev/fd/N must hash full regular file from offset 0");
-        assert_eq!(f.stream_position().unwrap(), 1, "/dev/fd/N must not advance the underlying fd cursor");
+        for p in [&fd_path, &link_path] {
+            let got = crate::hash_path_hash(&args, p, &stdin_ctx, None).unwrap();
+            assert_eq!(got, blake3::convenience::hash(b"abc"), "{} must hash full regular file from offset 0", p.display());
+            assert_eq!(f.stream_position().unwrap(), 1, "{} must not advance the underlying fd cursor", p.display());
+        }
     }
 }
 

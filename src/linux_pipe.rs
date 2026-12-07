@@ -51,7 +51,9 @@ const MAX_FILE_ROOMS: u64 = 48;
 const USER_LARGE_BIT: u64 = 1 << 63;
 
 pub(crate) fn applies_to_paths(args: &Args, paths: &[PathBuf], stdin_ctx: &StdinContext) -> bool {
-    args.is_standard_32() && paths.len() > 1 && paths.iter().all(|p| stdin_ctx.classify(p) == InputRole::Path)
+    args.is_standard_32()
+        && paths.len() > 1
+        && paths.iter().all(|p| stdin_ctx.classify(p) == InputRole::Path && !(args.keyed() && stdin_ctx.is_stdin_alias_any_kind(p)))
 }
 
 enum RingStream {

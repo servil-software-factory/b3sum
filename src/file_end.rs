@@ -31,11 +31,18 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 /// Files whose reads pass this bound promote to incremental streaming hashing.
 pub(crate) const SMALL_MEM_CAP: usize = 4 << 20;
 
-/// Device and inode pair identifying an open Unix file description's target.
+/// Identity of an open Unix file description's stream target.
+/// On Linux, non-cloning terminals are keyed by their underlying tty device
+/// number (`TIOCGDEV`, falling back to `st_rdev`) so `/dev/tty` and its
+/// controlling `/dev/pts/N` slave share one identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct StreamId {
-    pub(crate) dev: u64,
-    pub(crate) ino: u64,
+pub(crate) enum StreamId {
+    Inode {
+        dev: u64,
+        ino: u64,
+    },
+    #[cfg(target_os = "linux")]
+    Tty(u64),
 }
 
 /// File semantics relevant to descriptor aliasing and offset ownership.
@@ -120,12 +127,62 @@ pub(crate) fn ensure_byte_stream_fd(fd: RawFd, mode_type: libc::mode_t) -> crate
     Ok(())
 }
 
-/// Stat `fd` and verify it is safe to read as a byte stream, failing closed on
-/// either `fstat` or `getsockopt(SO_TYPE)` errors.
+/// Verify that `fd` is open for reading (rejecting `O_WRONLY` and Linux
+/// `O_PATH` descriptors with `EBADF`). Standard library `io::stdin()` silently
+/// turns `EBADF` into EOF (`Ok(0)`), which would otherwise hash an unreadable
+/// descriptor as the empty input.
+pub(crate) fn ensure_readable_fd(fd: RawFd) -> io::Result<()> {
+    // Sound: `fcntl(F_GETFL)` queries open-file flags without touching memory.
+    let fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if fl < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (fl & libc::O_ACCMODE) == libc::O_WRONLY {
+        return Err(io::Error::from_raw_os_error(libc::EBADF));
+    }
+    #[cfg(target_os = "linux")]
+    if (fl & libc::O_PATH) != 0 {
+        return Err(io::Error::from_raw_os_error(libc::EBADF));
+    }
+    Ok(())
+}
+
+/// Stat `fd` and verify it is readable and safe to read as a byte stream,
+/// failing closed on `fcntl`, `fstat`, or `getsockopt(SO_TYPE)` errors.
 pub(crate) fn validate_byte_stream_fd(fd: RawFd) -> crate::err::Result<FdMeta> {
+    ensure_readable_fd(fd)?;
     let meta = fstat_fd(fd)?;
     ensure_byte_stream_fd(fd, meta.mode_type)?;
     Ok(meta)
+}
+
+/// Raw fd-0 reader calling `libc::read(0, ...)` directly so kernel read errors
+/// (including `EBADF` on a write-only stdin descriptor) are propagated rather
+/// than turned into EOF by `std::io::stdin()`.
+pub(crate) struct RawStdin(io::Stdin);
+
+impl RawStdin {
+    pub(crate) fn new() -> Self {
+        Self(io::stdin())
+    }
+}
+
+impl AsFd for RawStdin {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+impl Read for RawStdin {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let ask = buf.len().min(isize::MAX as usize);
+        // Sound: `buf` is exclusively writable for `ask` bytes on fd 0.
+        let rc = unsafe { libc::read(0, buf.as_mut_ptr().cast(), ask) };
+        if rc < 0 { Err(io::Error::last_os_error()) } else { Ok(rc as usize) }
+    }
 }
 
 /// Best-effort write of a short fatal diagnostic (`<= 512` bytes) to fd 2
@@ -181,12 +238,30 @@ pub(crate) fn write_fatal_best_effort(msg: &[u8]) {
         }
         libc::S_IFSOCK => {
             #[cfg(target_os = "linux")]
-            let flags = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+            {
+                let flags = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+                // Sound: `msg` is valid readable memory; `send` with `MSG_DONTWAIT | MSG_NOSIGNAL`
+                // never blocks or raises SIGPIPE and is async-signal-safe.
+                let _ = unsafe { libc::send(2, msg.as_ptr().cast(), msg.len(), flags) };
+            }
             #[cfg(not(target_os = "linux"))]
-            let flags = libc::MSG_DONTWAIT;
-            // Sound: `msg` is valid readable memory; `send` with `MSG_DONTWAIT`
-            // never blocks and is async-signal-safe.
-            let _ = unsafe { libc::send(2, msg.as_ptr().cast(), msg.len(), flags) };
+            {
+                // Sound: `sigemptyset`, `sigaddset`, `sigprocmask`, and `send`
+                // are async-signal-safe; blocking `SIGPIPE` prevents a closed
+                // stderr socket peer on macOS from terminating the fatal path
+                // before `_exit(1)`.
+                unsafe {
+                    let mut mask = core::mem::MaybeUninit::<libc::sigset_t>::uninit();
+                    let mut prev = core::mem::MaybeUninit::<libc::sigset_t>::uninit();
+                    let masked = libc::sigemptyset(mask.as_mut_ptr()) == 0
+                        && libc::sigaddset(mask.as_mut_ptr(), libc::SIGPIPE) == 0
+                        && libc::sigprocmask(libc::SIG_BLOCK, mask.as_ptr(), prev.as_mut_ptr()) == 0;
+                    if masked {
+                        let _ = libc::send(2, msg.as_ptr().cast(), msg.len(), libc::MSG_DONTWAIT);
+                        let _ = libc::sigprocmask(libc::SIG_SETMASK, prev.as_ptr(), core::ptr::null_mut());
+                    }
+                }
+            }
         }
         #[cfg(target_os = "linux")]
         libc::S_IFIFO | libc::S_IFCHR => {
@@ -243,6 +318,16 @@ thread_local! {
     pub(crate) static FSTAT_CALLS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
+/// Resolve a Linux terminal descriptor to its underlying tty device number via
+/// `TIOCGDEV` (falling back to `rdev`), so `/dev/tty` and `/dev/pts/N` map to
+/// the same [`StreamId::Tty`].
+#[cfg(target_os = "linux")]
+fn linux_tty_dev(fd: RawFd, rdev: libc::dev_t) -> u64 {
+    let mut dev: libc::c_uint = 0;
+    // Sound: `TIOCGDEV` writes one `c_uint` into `dev` when `fd` is a tty.
+    if unsafe { libc::ioctl(fd, libc::TIOCGDEV, &mut dev) } == 0 { u64::from(dev) } else { rdev as u64 }
+}
+
 /// Query `(dev, ino, kind, len)` directly on `fd` using `fstat`, without
 /// duplicating the descriptor.
 pub(crate) fn fstat_fd(fd: RawFd) -> io::Result<FdMeta> {
@@ -257,13 +342,18 @@ pub(crate) fn fstat_fd(fd: RawFd) -> io::Result<FdMeta> {
     // Sound: `fstat` returned 0 and initialized `st`.
     let st = unsafe { st.assume_init() };
     let mode_type = st.st_mode & libc::S_IFMT;
+    let is_tty = mode_type == libc::S_IFCHR && is_reopenable_tty_fd(fd, st.st_rdev);
     let kind = match mode_type {
         libc::S_IFREG => FileKind::Regular,
         libc::S_IFIFO | libc::S_IFSOCK => FileKind::Stream,
-        libc::S_IFCHR if is_reopenable_tty_fd(fd, st.st_rdev) => FileKind::Stream,
+        libc::S_IFCHR if is_tty => FileKind::Stream,
         _ => FileKind::Other,
     };
-    Ok(FdMeta { id: StreamId { dev: st.st_dev as u64, ino: st.st_ino as u64 }, kind, mode_type, len: st.st_size.max(0) as u64 })
+    #[cfg(target_os = "linux")]
+    let id = if is_tty { StreamId::Tty(linux_tty_dev(fd, st.st_rdev)) } else { StreamId::Inode { dev: st.st_dev as u64, ino: st.st_ino as u64 } };
+    #[cfg(not(target_os = "linux"))]
+    let id = StreamId::Inode { dev: st.st_dev as u64, ino: st.st_ino as u64 };
+    Ok(FdMeta { id, kind, mode_type, len: st.st_size.max(0) as u64 })
 }
 
 /// Snapshot of process standard input and working directory used to classify
@@ -284,13 +374,6 @@ pub(crate) enum InputRole {
     /// FIFO, Unix socket, or terminal). Must read from fd 0 directly rather
     /// than reopening the pathname.
     StdinStreamAlias,
-    /// macOS `/dev/stdin` or `/dev/fd/<N>` (for any descriptor `N`) when OS
-    /// lookup confirms the path resolves to Darwin's `fd(4)` entry for a
-    /// regular file: opened via the pathname (preserving OS lookup errors and
-    /// permissions) and read from offset 0 via positioned `pread` or `mmap`
-    /// without moving the underlying open-file description's shared cursor.
-    #[cfg(target_os = "macos")]
-    DarwinRegularDevFd,
     /// Ordinary pathname opened normally.
     Path,
 }
@@ -346,6 +429,27 @@ impl StdinContext {
         is_under(&cur)
     }
 
+    /// Whether `path` names standard input regardless of whether stdin is a
+    /// consumable stream or a regular file (used by `--keyed` so `b3sum --keyed
+    /// /dev/stdin < keyfile` rejects stdin just like `b3sum --keyed - < keyfile`).
+    pub(crate) fn is_stdin_alias_any_kind(&self, path: &Path) -> bool {
+        if crate::is_stdin(path) {
+            return true;
+        }
+        if self.might_be_dev_or_proc(path)
+            && let Some(stdin) = self.stdin
+        {
+            if path_matches_fd_meta(path, stdin) {
+                return true;
+            }
+            #[cfg(target_os = "macos")]
+            if darwin_dev_fd_number(path) == Some(0) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Classify `path` consistently across hashing operands, `--outboard`,
     /// XOF mode, and `--check` entries. Every alias decision is verified by
     /// the OS against the original operand (never by lexical text alone).
@@ -372,10 +476,6 @@ impl StdinContext {
                 })
             {
                 return InputRole::StdinStreamAlias;
-            }
-            #[cfg(target_os = "macos")]
-            if is_verified_darwin_regular_dev_fd(path) {
-                return InputRole::DarwinRegularDevFd;
             }
         }
         InputRole::Path
@@ -428,17 +528,10 @@ fn darwin_dev_fd_number(path: &Path) -> Option<i32> {
     None
 }
 
-/// Verify via OS resolution that `path` resolves to a Darwin `fd(4)` entry
-/// referring to a regular file.
-#[cfg(target_os = "macos")]
-fn is_verified_darwin_regular_dev_fd(path: &Path) -> bool {
-    darwin_dev_fd_number(path).is_some() && std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
-}
-
 /// Shared OS `stat` helper for pathname-to-identity checks: rejects
 /// trailing slashes and Linux cloning PTY master devices (`/dev/ptmx`),
-/// returning `(S_IFMT file-type bits, StreamId)` on match.
-fn stat_path_identity(path: &Path) -> Option<(u32, StreamId)> {
+/// returning `(S_IFMT file-type bits, StreamId, st_rdev)` on match.
+fn stat_path_identity(path: &Path) -> Option<(u32, StreamId, u64)> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
     if path.as_os_str().as_bytes().ends_with(b"/") {
@@ -450,31 +543,205 @@ fn stat_path_identity(path: &Path) -> Option<(u32, StreamId)> {
     if mode_type == u32::from(libc::S_IFCHR) && is_ptmx_rdev(meta.rdev()) {
         return None;
     }
-    Some((mode_type, StreamId { dev: meta.dev(), ino: meta.ino() }))
+    Some((mode_type, StreamId::Inode { dev: meta.dev(), ino: meta.ino() }, meta.rdev()))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_path_tty_matches(path: &Path, rdev: u64, target_rdev: u64) -> bool {
+    if rdev == target_rdev {
+        return true;
+    }
+    // `/dev/tty` (major 5, minor 0) aliases the process's controlling terminal
+    // under a distinct device node; open non-blockingly with `O_NOCTTY` to
+    // resolve its underlying tty device via `TIOCGDEV`.
+    if rdev == libc::makedev(5, 0) {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Ok(file) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC).open(path) {
+            return linux_tty_dev(file.as_raw_fd(), rdev as libc::dev_t) == target_rdev;
+        }
+    }
+    false
 }
 
 /// Whether `path` currently resolves via OS `stat` to the exact same `(dev, ino)`
-/// AND file type (`S_IFMT`) as `target` (preserving symlinks, `..`, and trailing
-/// directory requirements), excluding cloning PTY master devices.
+/// (or underlying tty device on Linux) AND file type (`S_IFMT`) as `target`
+/// (preserving symlinks, `..`, and trailing directory requirements), excluding
+/// cloning PTY master devices.
 pub(crate) fn path_matches_fd_meta(path: &Path, target: FdMeta) -> bool {
-    stat_path_identity(path).is_some_and(|(mode_type, id)| mode_type == u32::from(target.mode_type) && id == target.id)
+    stat_path_identity(path).is_some_and(|(mode_type, id, _rdev)| {
+        if mode_type != u32::from(target.mode_type) {
+            return false;
+        }
+        match target.id {
+            StreamId::Inode { .. } => id == target.id,
+            #[cfg(target_os = "linux")]
+            StreamId::Tty(target_rdev) => linux_path_tty_matches(path, _rdev, target_rdev),
+        }
+    })
 }
 
 /// Whether `path` currently resolves via OS `stat` to a stream matching `stream`
 /// (excluding cloning PTY master devices).
 pub(crate) fn path_matches_stream(path: &Path, stream: StreamId) -> bool {
-    stat_path_identity(path).is_some_and(|(mode_type, id)| {
-        (mode_type == u32::from(libc::S_IFIFO) || mode_type == u32::from(libc::S_IFSOCK) || mode_type == u32::from(libc::S_IFCHR)) && id == stream
+    stat_path_identity(path).is_some_and(|(mode_type, id, _rdev)| {
+        if !(mode_type == u32::from(libc::S_IFIFO) || mode_type == u32::from(libc::S_IFSOCK) || mode_type == u32::from(libc::S_IFCHR)) {
+            return false;
+        }
+        match stream {
+            StreamId::Inode { .. } => id == stream,
+            #[cfg(target_os = "linux")]
+            StreamId::Tty(target_rdev) => mode_type == u32::from(libc::S_IFCHR) && linux_path_tty_matches(path, _rdev, target_rdev),
+        }
     })
 }
 
+/// Raise soft `RLIMIT_NOFILE` toward `rlim_max` when needed, count live open
+/// file descriptors below the resulting cap, and bound multi-file worker
+/// concurrency so concurrent opens never trip `EMFILE` on valid inputs.
+pub(crate) fn cap_file_workers(desired: usize, fds_per_worker: usize, reserve_fds: usize) -> usize {
+    if desired <= 1 {
+        return desired;
+    }
+    let fds_per_worker = fds_per_worker.max(1);
+    let need = desired.saturating_mul(fds_per_worker).saturating_add(reserve_fds).saturating_add(16);
+    let mut rlim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // Sound: `rlim` is a valid stack `libc::rlimit` pointer.
+    let cap = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } == 0 {
+        #[cfg(target_os = "macos")]
+        let want_limit = (need as libc::rlim_t).min(10_240);
+        #[cfg(not(target_os = "macos"))]
+        let want_limit = need as libc::rlim_t;
+        if rlim.rlim_cur < want_limit && rlim.rlim_max > rlim.rlim_cur {
+            let raised = want_limit.min(rlim.rlim_max);
+            let try_rlim = libc::rlimit { rlim_cur: raised, rlim_max: rlim.rlim_max };
+            // Sound: `try_rlim` is a valid stack `libc::rlimit` pointer.
+            if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &try_rlim) } == 0 {
+                rlim.rlim_cur = raised;
+            }
+        }
+        usize::try_from(rlim.rlim_cur).unwrap_or(usize::MAX)
+    } else {
+        return 1;
+    };
+    #[cfg(target_os = "linux")]
+    let fd_dir = "/proc/self/fd";
+    #[cfg(target_os = "macos")]
+    let fd_dir = "/dev/fd";
+    let open_fds = (|| -> Option<usize> {
+        let entries = std::fs::read_dir(fd_dir).ok()?;
+        let mut below = 0usize;
+        for entry in entries {
+            let entry = entry.ok()?;
+            if let Some(fd) = entry.file_name().to_str().and_then(|s| s.parse::<usize>().ok())
+                && fd < cap
+            {
+                below += 1;
+            }
+        }
+        // `read_dir` itself opened one FD below `cap` to enumerate the directory.
+        Some(below.saturating_sub(1))
+    })();
+    let Some(open_fds) = open_fds else {
+        return 1;
+    };
+    let usable = cap.saturating_sub(open_fds.saturating_add(reserve_fds));
+    desired.min((usable / fds_per_worker).max(1))
+}
+
+/// Open a file using `open`, and on Linux if the open fails with `EMFILE` or
+/// `ENFILE`, drop any thread-local idle `io_uring` descriptor and retry once.
+pub(crate) fn open_with_ring_eviction(mut open: impl FnMut() -> io::Result<File>) -> io::Result<File> {
+    match open() {
+        Ok(file) => Ok(file),
+        #[cfg(target_os = "linux")]
+        Err(err) if matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) && crate::uring::drop_idle_ring() => open(),
+        Err(err) => Err(err),
+    }
+}
+
+/// On Linux, when rejecting a forbidden consumable stream (e.g. a FIFO
+/// checkfile), pin the pathname first with `O_PATH | O_CLOEXEC` (which never
+/// blocks waiting for a FIFO writer), validate its `fstat` identity against
+/// `forbid`, and then open `/proc/self/fd/<path_fd>` so a pathname swap
+/// between pre-check and `File::open` cannot hang on the forbidden FIFO.
+/// If `RLIMIT_NOFILE` cannot hold both `path_fd` and the opened file, drops
+/// `path_fd` and falls back to `File::open(path)` (still verified post-open).
+#[cfg(target_os = "linux")]
+fn open_linux_nonblocking_guarded(path: &Path, forbid: StreamId) -> crate::err::Result<File> {
+    use std::ffi::CString;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+        return Ok(open_with_ring_eviction(|| File::open(path))?);
+    };
+    let open_path_fd = || -> io::Result<OwnedFd> {
+        // Sound: `cpath` is a valid NUL-terminated path; `O_PATH | O_CLOEXEC`
+        // pins the resolved inode without blocking on a FIFO.
+        let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+        if fd < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            // Sound: `fd` was just returned by `open`.
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        }
+    };
+    let path_fd = match open_path_fd() {
+        Ok(fd) => Some(fd),
+        Err(err) if matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) && crate::uring::drop_idle_ring() => open_path_fd().ok(),
+        Err(err) if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP | libc::EPERM)) => None,
+        Err(err) => return Err(err.into()),
+    };
+    if let Some(path_fd) = path_fd {
+        let mut st = core::mem::MaybeUninit::<libc::stat>::zeroed();
+        // Sound: `st` is valid writable storage for `libc::stat`.
+        if unsafe { libc::fstat(path_fd.as_raw_fd(), st.as_mut_ptr()) } == 0 {
+            // Sound: `fstat` succeeded and initialized `st`.
+            let st = unsafe { st.assume_init() };
+            let mode_type = st.st_mode & libc::S_IFMT;
+            let matches_forbid = match forbid {
+                StreamId::Inode { dev, ino } => {
+                    (mode_type == libc::S_IFIFO || mode_type == libc::S_IFSOCK || mode_type == libc::S_IFCHR)
+                        && st.st_dev as u64 == dev
+                        && st.st_ino as u64 == ino
+                }
+                StreamId::Tty(target_rdev) => mode_type == libc::S_IFCHR && linux_path_tty_matches(path, st.st_rdev as u64, target_rdev),
+            };
+            if matches_forbid {
+                crate::bail!("this checkfile is a stream, and cannot also be a file to check");
+            }
+        }
+        let proc_path = format!("/proc/self/fd/{}", path_fd.as_raw_fd());
+        match open_with_ring_eviction(|| File::open(&proc_path)) {
+            Ok(file) => return Ok(file),
+            Err(err) if matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR | libc::EACCES | libc::EPERM | libc::EMFILE | libc::ENFILE)) => {
+                drop(path_fd);
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(open_with_ring_eviction(|| File::open(path))?)
+}
+
 /// Open `path` and immediately check its `fstat` identity against an optional
-/// forbidden consumable stream (e.g., the checkfile's own pipe/FIFO). Checks
-/// `stat(path)` first so rejecting the checkfile's own FIFO does not block
-/// waiting for another writer, then re-verifies `fstat(fd)` after open to
-/// close pathname-swap TOCTOU races.
+/// forbidden consumable stream (e.g., the checkfile's own pipe/FIFO). On Linux
+/// uses `O_PATH` pinning when a stream is forbidden so even a pathname-swap
+/// race onto the checkfile's FIFO cannot block waiting for a writer, then
+/// re-verifies `fstat(fd)` after open.
 pub(crate) fn open_checked(path: &Path, forbidden: Option<StreamId>) -> crate::err::Result<(File, FdMeta)> {
-    open_checked_with(path, forbidden, |p| File::open(p))
+    #[cfg(target_os = "linux")]
+    if let Some(forbid) = forbidden {
+        if path_matches_stream(path, forbid) {
+            crate::bail!("this checkfile is a stream, and cannot also be a file to check");
+        }
+        let file = open_linux_nonblocking_guarded(path, forbid)?;
+        let meta = fstat_fd(file.as_raw_fd())?;
+        if meta.kind == FileKind::Stream && meta.id == forbid {
+            crate::bail!("this checkfile is a stream, and cannot also be a file to check");
+        }
+        ensure_byte_stream_fd(file.as_raw_fd(), meta.mode_type)?;
+        return Ok((file, meta));
+    }
+    open_checked_with(path, forbidden, |p| open_with_ring_eviction(|| File::open(p)))
 }
 
 /// Inner implementation of [`open_checked`] parameterized on the open call so
@@ -758,6 +1025,7 @@ fn finish_capped(mode: blake3::Mode<'_>, file: &mut File, buf: &[u8], reached_eo
 
 /// Read `file` sequentially up to `SMALL_MEM_CAP` (seeded with `initial_cap`)
 /// and hash either in memory or by promoting to streaming.
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn hash_small_sequential(mode: blake3::Mode<'_>, file: &mut File, initial_cap: usize) -> io::Result<HashRead> {
     let mut buf = Vec::with_capacity(initial_cap);
     let reached_eof = read_sequential_capped(file, &mut buf, crate::SMALL_MEM_CAP)?;

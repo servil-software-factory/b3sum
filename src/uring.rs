@@ -201,6 +201,12 @@ thread_local! {
     static LOCAL_URING: Cell<Option<Uring>> = const { Cell::new(None) };
 }
 
+/// Drop this thread's idle cached `Uring` (if any) to free a file descriptor
+/// under tight `RLIMIT_NOFILE` budgets. Returns `true` if a ring was dropped.
+pub(crate) fn drop_idle_ring() -> bool {
+    LOCAL_URING.with(|c| c.take().is_some())
+}
+
 impl Uring {
     /// Acquire this thread's cached `Uring` with at least `entries` SQEs, or create one.
     pub(crate) fn acquire(entries: u32) -> io::Result<Self> {
@@ -344,7 +350,18 @@ impl Uring {
         if self.sq_space_left() == 0 {
             return false;
         }
-        let len = read_len(room);
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut len = read_len(room);
+        #[cfg(test)]
+        if SPOIL.load(Ordering::Relaxed) == 1 && len > 1 && spoil_this_one() {
+            let half = len / 2;
+            // Sound: caller guarantees `buf[..room]` is exclusively writable;
+            // poison the unread tail so any caller assuming the full room was
+            // filled produces a wrong digest instead of passing on stale bytes.
+            unsafe { ptr::write_bytes(buf.add(half as usize), 0xA5, room - half as usize) };
+            len = half;
+            SPOILED.fetch_add(1, Ordering::Relaxed);
+        }
         let idx = (self.local_sq_tail & self.sq_mask) as usize;
         // Sound: `idx` is below `sq_entries` (masked), so the write is inside
         // the ring's SQE array (the SQ indirection array was initialized once
@@ -427,37 +444,79 @@ impl Uring {
     }
 }
 
+/// Outcome of a single `io_uring_enter` syscall.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EnterOutcome {
+    Submitted(u32),
+    Interrupted,
+    /// Temporary kernel resource pressure (`EAGAIN` / `EBUSY`): retain the ring
+    /// and its buffers, reconcile `sq_head`, and retry with bounded backoff.
+    Retryable,
+}
+
 /// Drive the `io_uring_enter` submission loop until all queued SQEs are
 /// submitted (or a wait-only enter completes), enforcing forward progress on
-/// every iteration.
+/// every iteration and retrying transient `EAGAIN`/`EBUSY` pressure without
+/// releasing in-flight buffers.
 pub(crate) fn run_submit_loop(
     mut to_submit: u32,
     min_complete: u32,
     local_sq_tail: u32,
     mut read_sq_head: impl FnMut() -> u32,
-    mut do_enter: impl FnMut(u32) -> Option<u32>,
+    mut do_enter: impl FnMut(u32) -> EnterOutcome,
 ) -> Result<(), &'static str> {
+    const MAX_RETRYABLE: u32 = 256;
+    let mut consecutive_retryable = 0u32;
     loop {
         let sq_head_before = read_sq_head();
-        if let Some(submitted) = do_enter(to_submit) {
-            if to_submit == 0 {
-                if submitted != 0 {
-                    return Err("io_uring_enter reported submissions with none queued");
+        match do_enter(to_submit) {
+            EnterOutcome::Submitted(submitted) => {
+                consecutive_retryable = 0;
+                if to_submit == 0 {
+                    if submitted != 0 {
+                        return Err("io_uring_enter reported submissions with none queued");
+                    }
+                    return Ok(());
                 }
-                return Ok(());
+                let sq_head_after = read_sq_head();
+                match reconcile_submit_progress(to_submit, submitted, sq_head_before, sq_head_after, local_sq_tail) {
+                    Ok(0) => return Ok(()),
+                    Ok(remaining) => to_submit = remaining,
+                    Err(reason) => return Err(reason),
+                }
             }
-            let sq_head_after = read_sq_head();
-            match reconcile_submit_progress(to_submit, submitted, sq_head_before, sq_head_after, local_sq_tail) {
-                Ok(0) => return Ok(()),
-                Ok(remaining) => to_submit = remaining,
-                Err(reason) => return Err(reason),
+            EnterOutcome::Interrupted => {
+                // Interrupted: the kernel may have consumed some SQEs.
+                let head = read_sq_head();
+                let next_rem = local_sq_tail.wrapping_sub(head);
+                if next_rem < to_submit {
+                    consecutive_retryable = 0;
+                }
+                to_submit = next_rem;
+                if min_complete == 0 && to_submit == 0 {
+                    return Ok(());
+                }
             }
-        } else {
-            // Interrupted: the kernel may have consumed some SQEs.
-            let head = read_sq_head();
-            to_submit = local_sq_tail.wrapping_sub(head);
-            if min_complete == 0 && to_submit == 0 {
-                return Ok(());
+            EnterOutcome::Retryable => {
+                let head = read_sq_head();
+                let next_rem = local_sq_tail.wrapping_sub(head);
+                if next_rem < to_submit {
+                    consecutive_retryable = 0;
+                } else {
+                    consecutive_retryable += 1;
+                    if consecutive_retryable > MAX_RETRYABLE {
+                        return Err("io_uring_enter remained temporarily unavailable (EAGAIN/EBUSY)");
+                    }
+                    if consecutive_retryable <= 16 {
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_micros(100));
+                    }
+                }
+                to_submit = next_rem;
+                if min_complete == 0 && to_submit == 0 {
+                    return Ok(());
+                }
             }
         }
     }
@@ -566,14 +625,16 @@ pub(crate) static SPOIL: std::sync::atomic::AtomicUsize = std::sync::atomic::Ato
 pub(crate) static SPOILED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
-fn spoiled(mut cqe: IoUringCqe) -> IoUringCqe {
+fn spoil_this_one() -> bool {
     static SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let this_one = || SEEN.fetch_add(1, Ordering::Relaxed) % 2 == 0;
+    SEEN.fetch_add(1, Ordering::Relaxed) % 2 == 0
+}
+
+#[cfg(test)]
+fn spoiled(mut cqe: IoUringCqe) -> IoUringCqe {
     let before = cqe.res;
-    match SPOIL.load(Ordering::Relaxed) {
-        1 if cqe.res > 1 && this_one() => cqe.res /= 2,
-        2 if cqe.res >= 0 && this_one() => cqe.res = -libc::EINTR,
-        _ => {}
+    if SPOIL.load(Ordering::Relaxed) == 2 && cqe.res >= 0 && spoil_this_one() {
+        cqe.res = -libc::EINTR;
     }
     if cqe.res != before {
         SPOILED.fetch_add(1, Ordering::Relaxed);
@@ -581,18 +642,22 @@ fn spoiled(mut cqe: IoUringCqe) -> IoUringCqe {
     cqe
 }
 
-/// None means interrupted; every other error is fatal. Keep this decision
-/// at the syscall, before any caller can release an in-flight buffer.
+/// Classify `io_uring_enter` into completion, `EINTR`, retryable temporary
+/// pressure (`EAGAIN`/`EBUSY`), or fatal abort before any in-flight buffer can
+/// be released.
 #[inline]
-fn enter(fd: RawFd, to_submit: u32, min_complete: u32, flags: u32) -> Option<u32> {
+fn enter(fd: RawFd, to_submit: u32, min_complete: u32, flags: u32) -> EnterOutcome {
     // Sound: a system call with plain values; no signal mask is passed.
     let rc = unsafe { libc::syscall(libc::SYS_io_uring_enter, fd, to_submit, min_complete, flags, ptr::null::<libc::sigset_t>(), size_of::<libc::sigset_t>()) };
     if rc >= 0 {
-        return Some(u32::try_from(rc).expect("non-negative enter count fits u32"));
+        return EnterOutcome::Submitted(u32::try_from(rc).expect("non-negative enter count fits u32"));
     }
     let err = io::Error::last_os_error();
     if err.kind() == io::ErrorKind::Interrupted {
-        return None;
+        return EnterOutcome::Interrupted;
+    }
+    if matches!(err.raw_os_error(), Some(libc::EAGAIN | libc::EBUSY)) {
+        return EnterOutcome::Retryable;
     }
     let errno = err.raw_os_error().unwrap_or(0);
     crate::file_end::write_fatal_fmt(format_args!("b3sum: io_uring_enter failed (errno {errno}); stopping before pending reads' buffers can be released\n"));
@@ -857,6 +922,7 @@ mod test {
 
     #[test]
     fn reconcile_submit_progress_rejects_overcount_and_zero_progress() {
+        use super::EnterOutcome;
         // Normal full & partial progress through the actual production submit loop.
         assert_eq!(
             super::run_submit_loop(
@@ -866,7 +932,7 @@ mod test {
                 || 10,
                 |rem| {
                     assert_eq!(rem, 0);
-                    Some(0)
+                    EnterOutcome::Submitted(0)
                 }
             ),
             Ok(())
@@ -883,10 +949,10 @@ mod test {
                     calls.set(c);
                     if c == 1 {
                         assert_eq!(rem, 4);
-                        Some(1)
+                        EnterOutcome::Submitted(1)
                     } else {
                         assert_eq!(rem, 3);
-                        Some(3)
+                        EnterOutcome::Submitted(3)
                     }
                 },
             ),
@@ -905,20 +971,52 @@ mod test {
                     step += 1;
                     if step == 1 {
                         head.set(12);
-                        Some(0)
+                        EnterOutcome::Submitted(0)
                     } else {
                         head.set(14);
-                        Some(2)
+                        EnterOutcome::Submitted(2)
                     }
                 },
             ),
             Ok(())
         );
+        // Transient EAGAIN/EBUSY retries and recovers when progress resumes.
+        let mut retry_calls = 0u32;
+        assert_eq!(
+            super::run_submit_loop(
+                2,
+                0,
+                12,
+                || 10,
+                |rem| {
+                    retry_calls += 1;
+                    if retry_calls <= 3 { EnterOutcome::Retryable } else { EnterOutcome::Submitted(rem) }
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!(retry_calls, 4);
+        // Permanent EAGAIN/EBUSY fails closed after bounded retries.
+        let mut stuck_calls = 0u32;
+        assert!(
+            super::run_submit_loop(
+                2,
+                0,
+                12,
+                || 10,
+                |_| {
+                    stuck_calls += 1;
+                    EnterOutcome::Retryable
+                },
+            )
+            .is_err()
+        );
+        assert!(stuck_calls > 16);
         // Wrap-around sq_head advancement works cleanly.
         assert_eq!(super::reconcile_submit_progress(4, 0, u32::MAX - 1, 1, 2), Ok(1));
         // Over-count rejected by the loop rather than silently saturating to 0.
-        assert!(super::run_submit_loop(2, 0, 12, || 10, |_| Some(3)).is_err());
-        assert!(super::run_submit_loop(0, 1, 10, || 10, |_| Some(1)).is_err());
+        assert!(super::run_submit_loop(2, 0, 12, || 10, |_| EnterOutcome::Submitted(3)).is_err());
+        assert!(super::run_submit_loop(0, 1, 10, || 10, |_| EnterOutcome::Submitted(1)).is_err());
         // Zero progress with pending SQEs and unmoved sq_head rejected immediately
         // instead of looping forever.
         let mut stall_calls = 0u32;
@@ -931,7 +1029,7 @@ mod test {
                 |_| {
                     stall_calls += 1;
                     assert!(stall_calls <= 2, "submit loop must fail stop instead of spinning");
-                    Some(0)
+                    EnterOutcome::Submitted(0)
                 },
             )
             .is_err()

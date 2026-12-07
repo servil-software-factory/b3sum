@@ -2035,3 +2035,291 @@ fn test_inherited_dgram_socket_rejected_across_digest_xof_and_outboard() {
         assert!(stderr.contains("record-oriented socket input is not supported"), "{label}: expected socket refusal on macOS, got stderr={stderr}");
     }
 }
+
+/// Write-only stdin (`0>/dev/null`) must fail across digest, XOF, outboard,
+/// keyed, and `--check` modes instead of silently hashing as empty input.
+#[test]
+fn test_write_only_stdin_fails_and_never_hashes_as_empty() {
+    blake3::initialize();
+    let dir = tempfile::tempdir().unwrap();
+    let empty_hash = blake3::convenience::hash(b"").to_hex();
+    let manifest = dir.path().join("empty_stdin.b3");
+    fs::write(&manifest, format!("{empty_hash}  -\n")).unwrap();
+    let ob_dir = dir.path().join("ob");
+    fs::create_dir(&ob_dir).unwrap();
+    let wronly = || fs::OpenOptions::new().write(true).open("/dev/null").unwrap();
+
+    for (label, args) in [
+        ("digest", vec!["-".to_string()]),
+        ("xof", vec!["--length".to_string(), "33".to_string(), "-".to_string()]),
+        ("outboard", vec!["--outboard".to_string(), ob_dir.to_str().unwrap().to_string(), "-".to_string()]),
+        ("keyed", vec!["--keyed".to_string(), manifest.to_str().unwrap().to_string()]),
+        ("check", vec!["--check".to_string(), manifest.to_str().unwrap().to_string()]),
+        ("check-stdin", vec!["--check".to_string(), "-".to_string()]),
+    ] {
+        let out = std::process::Command::new(b3sum_exe()).args(&args).stdin(wronly()).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{label}: write-only stdin must exit nonzero; stdout={stdout:?} stderr={stderr:?}");
+        assert!(!stdout.contains(empty_hash.as_str()), "{label}: must never print empty digest on EBADF; stdout={stdout:?}");
+        assert!(!stdout.contains("-: OK"), "{label}: must never report OK on EBADF; stdout={stdout:?}");
+    }
+}
+
+/// `--version` and `--help` with a read-only fd 1 (`1<file`) must fail with
+/// exit 1 instead of silently succeeding with no output.
+#[test]
+fn test_version_and_help_fail_on_readonly_stdout() {
+    let dir = tempfile::tempdir().unwrap();
+    let ro_path = dir.path().join("ro");
+    fs::write(&ro_path, b"readonly").unwrap();
+    for flag in ["--version", "--help"] {
+        let ro = fs::File::open(&ro_path).unwrap();
+        let out = std::process::Command::new(b3sum_exe()).arg(flag).stdout(ro).output().unwrap();
+        assert!(!out.status.success(), "{flag} with read-only fd 1 must fail");
+    }
+}
+
+/// A finite manifest naming `-` before a named FIFO must consume stdin BEFORE
+/// opening the FIFO, even with redirected stdout and `--num-threads 1`, so a
+/// single producer supplying stdin (> pipe capacity) and then the FIFO never
+/// deadlocks.
+#[test]
+fn test_check_stdin_before_fifo_does_not_deadlock() {
+    use std::io::Write;
+    blake3::initialize();
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("later.fifo");
+    let cpath = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+
+    // Larger than default Linux/macOS pipe buffer (256 KiB) so the producer
+    // blocks on stdin unless b3sum drains stdin before opening `later.fifo`.
+    let stdin_data = vec![0x5Au8; 256 * 1024];
+    let fifo_data = b"fifo-after-stdin";
+    let h_stdin = blake3::convenience::hash(&stdin_data).to_hex();
+    let h_fifo = blake3::convenience::hash(fifo_data).to_hex();
+    let manifest = dir.path().join("manifest.b3");
+    fs::write(&manifest, format!("{h_stdin}  -\n{h_fifo}  {}\n", fifo.display())).unwrap();
+
+    for threads in ["1", "2"] {
+        let mut child = std::process::Command::new(b3sum_exe())
+            .args(["--num-threads", threads, "--check", manifest.to_str().unwrap()])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut child_stdin = child.stdin.take().unwrap();
+        let fifo_clone = fifo.clone();
+        let data_clone = stdin_data.clone();
+        let producer = std::thread::spawn(move || {
+            child_stdin.write_all(&data_clone).unwrap();
+            drop(child_stdin);
+            let mut w = fs::OpenOptions::new().write(true).open(&fifo_clone).unwrap();
+            w.write_all(fifo_data).unwrap();
+        });
+        let out = child.wait_with_output().unwrap();
+        producer.join().unwrap();
+        assert!(out.status.success(), "threads={threads}: stderr={}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("-: OK\n{}: OK\n", fifo.display()));
+    }
+}
+
+/// A missing or empty checkfile must report a contextual error and STILL check
+/// all later valid checkfile operands (exiting 1 overall).
+#[test]
+fn test_check_continues_after_missing_or_empty_checkfile() {
+    blake3::initialize();
+    let dir = tempfile::tempdir().unwrap();
+    let good_file = dir.path().join("good.txt");
+    fs::write(&good_file, b"hello").unwrap();
+    let h = blake3::convenience::hash(b"hello").to_hex();
+    let valid = dir.path().join("valid.b3");
+    fs::write(&valid, format!("{h}  {}\n", good_file.display())).unwrap();
+    let empty = dir.path().join("empty.b3");
+    fs::write(&empty, b"").unwrap();
+    let missing = dir.path().join("does-not-exist.b3");
+
+    let out = std::process::Command::new(b3sum_exe())
+        .args(["--check", missing.to_str().unwrap(), empty.to_str().unwrap(), valid.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "missing/empty checkfiles must exit nonzero");
+    assert!(stdout.contains(&format!("{}: OK\n", good_file.display())), "later valid checkfile must still run; stdout={stdout:?}");
+    assert!(stderr.contains("does-not-exist.b3"), "stderr must name missing checkfile; stderr={stderr:?}");
+    assert!(stderr.contains("no checksum entries"), "stderr must report empty checkfile; stderr={stderr:?}");
+}
+
+/// Hostile filenames containing newlines or terminal escape bytes must be
+/// escaped on a single diagnostic line in stderr.
+#[test]
+fn test_missing_filename_controls_escaped_in_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    let hostile = dir.path().join("bad\nname\x1b[31m");
+    let out = std::process::Command::new(b3sum_exe()).arg(&hostile).output().unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.lines().count(), 1, "diagnostic must stay on one physical line: {stderr:?}");
+    assert!(stderr.contains("\\n"), "newline must be escaped: {stderr:?}");
+    assert!(stderr.contains("\\x1b"), "ESC must be escaped: {stderr:?}");
+}
+
+/// Under a tight descriptor limit (`RLIMIT_NOFILE=5`), an idle cached io_uring
+/// left behind by a stdin checkfile batch must be evicted on `EMFILE` so a
+/// following named checkfile and its entry still succeed.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_idle_ring_evicted_under_tight_fd_limit_across_checkfiles() {
+    use std::os::unix::process::CommandExt;
+    blake3::initialize();
+    let dir = tempfile::tempdir().unwrap();
+    let large = dir.path().join("large.bin");
+    let small = dir.path().join("small.bin");
+    let large_data = vec![0x33u8; 4 * 1024 * 1024];
+    fs::write(&large, &large_data).unwrap();
+    fs::write(&small, b"tiny").unwrap();
+    let h_large = blake3::convenience::hash(&large_data).to_hex();
+    let h_small = blake3::convenience::hash(b"tiny").to_hex();
+    let stdin_manifest = format!("{h_large}  {}\n", large.display());
+    let named_manifest = dir.path().join("named.b3");
+    fs::write(&named_manifest, format!("{h_small}  {}\n", small.display())).unwrap();
+
+    let mut cmd = std::process::Command::new(b3sum_exe());
+    cmd.args(["--num-threads", "1", "--no-mmap", "--check", "-", named_manifest.to_str().unwrap()])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    unsafe {
+        cmd.pre_exec(|| {
+            let lim = libc::rlimit { rlim_cur: 5, rlim_max: 5 };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &lim) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().unwrap();
+    std::io::Write::write_all(child.stdin.as_mut().unwrap(), stdin_manifest.as_bytes()).unwrap();
+    drop(child.stdin.take());
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "must evict idle ring on EMFILE; stdout={stdout:?} stderr={stderr:?}");
+    assert_eq!(stdout, format!("{}: OK\n{}: OK\n", large.display(), small.display()));
+}
+
+/// On Linux, when a checkfile is read from a controlling PTY slave (`/dev/pts/N`),
+/// an entry naming `/dev/tty` refers to the same terminal queue and must be
+/// rejected rather than consuming the checkfile's own input.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_controlling_pty_checkfile_rejects_dev_tty_self_reference() {
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    blake3::initialize();
+
+    let mut master: libc::c_int = -1;
+    let mut slave: libc::c_int = -1;
+    assert_eq!(unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) }, 0);
+    let master = unsafe { OwnedFd::from_raw_fd(master) };
+    let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+
+    let mut master_file = unsafe { fs::File::from_raw_fd(libc::dup(master.as_raw_fd())) };
+    let empty_hash = blake3::convenience::hash(b"").to_hex();
+    let line = format!("{empty_hash}  /dev/tty\n");
+
+    let slave_raw = slave.as_raw_fd();
+    let mut cmd = std::process::Command::new(b3sum_exe());
+    cmd.args(["--check", "-"]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::ioctl(slave_raw, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::dup2(slave_raw, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = cmd.spawn().unwrap();
+    drop(slave);
+    // Feed one manifest line + EOF (Ctrl-D in canonical mode) to the PTY master.
+    master_file.write_all(line.as_bytes()).unwrap();
+    master_file.write_all(&[0x04]).unwrap();
+    master_file.flush().unwrap();
+    let out = child.wait_with_output().unwrap();
+    drop(master_file);
+    drop(master);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "/dev/tty self-reference must fail; stdout={stdout:?} stderr={stderr:?}");
+    assert!(stdout.contains("/dev/tty: FAILED"), "stdout must mark /dev/tty FAILED; stdout={stdout:?} stderr={stderr:?}");
+}
+
+/// `--keyed` must reject `/dev/stdin` and `/dev/fd/0` even when stdin is a
+/// regular key file (matching `-` and piped `/dev/stdin`).
+#[test]
+fn test_keyed_rejects_regular_file_dev_stdin_aliases() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_file = dir.path().join("secret.key");
+    fs::write(&key_file, [0x42u8; 32]).unwrap();
+    let other = dir.path().join("other.txt");
+    fs::write(&other, b"hello").unwrap();
+
+    for alias in ["/dev/stdin", "/dev/fd/0"] {
+        for args in [vec!["--keyed", alias], vec!["--keyed", alias, other.to_str().unwrap()]] {
+            let kf = fs::File::open(&key_file).unwrap();
+            let out = std::process::Command::new(b3sum_exe()).args(&args).stdin(kf).output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{args:?}: keyed regular-file stdin alias must fail; stderr={stderr:?}");
+            assert!(stderr.contains("Cannot open `-` in keyed mode"), "{args:?}: expected keyed refusal, got stderr={stderr:?}");
+        }
+    }
+}
+
+/// Multi-file worker pools outside `linux_pipe` (stdin+files, XOF `--length`,
+/// and `--outboard`) must honor tight `RLIMIT_NOFILE` budgets instead of
+/// failing valid files with `EMFILE`.
+#[test]
+fn test_low_nofile_budget_across_all_multifile_modes() {
+    use std::os::unix::process::CommandExt;
+    let dir = tempfile::tempdir().unwrap();
+    let ob_dir = dir.path().join("ob");
+    fs::create_dir(&ob_dir).unwrap();
+    let mut paths = Vec::new();
+    for i in 0..24 {
+        let p = dir.path().join(format!("f{i:02}.bin"));
+        fs::write(&p, vec![i as u8; 64 * 1024]).unwrap();
+        paths.push(p.to_str().unwrap().to_string());
+    }
+
+    let cases: [(&str, Vec<String>); 3] = [
+        ("stdin+files", std::iter::once("-".to_string()).chain(paths.iter().cloned()).collect()),
+        ("xof", ["-l", "64", "--no-mmap"].into_iter().map(String::from).chain(paths.iter().cloned()).collect()),
+        ("outboard", ["--outboard", ob_dir.to_str().unwrap()].into_iter().map(String::from).chain(paths.iter().cloned()).collect()),
+    ];
+    for (label, args) in cases {
+        let mut cmd = std::process::Command::new(b3sum_exe());
+        cmd.args(&args).stdin(std::process::Stdio::null());
+        unsafe {
+            cmd.pre_exec(|| {
+                let lim = libc::rlimit { rlim_cur: 16, rlim_max: 16 };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &lim) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let out = cmd.output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{label}: failed under RLIMIT_NOFILE=16: stderr={stderr:?}");
+    }
+}

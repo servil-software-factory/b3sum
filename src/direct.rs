@@ -146,14 +146,28 @@ pub(crate) fn read<T: Send>(
     assert!(expected_pieces > 0, "direct::read requires a non-empty length");
     assert_eq!(outs.chunks_mut(per).len(), expected_pieces, "direct::read output slice must cover every piece");
     let opened = file;
+    let Ok(orig_meta) = crate::file_end::fstat_fd(opened.as_raw_fd()) else {
+        return Err(Failure::Unavailable);
+    };
+    if !orig_meta.is_file() {
+        return Err(Failure::Unavailable);
+    }
     // Open a new description of this very file, with independent flags and
     // offset. Reopening its old pathname could hash a different file after
     // a rename; changing flags on a dup would change the caller's too.
-    // Without procfs, the caller uses its original descriptor another way.
+    // Without genuine procfs (or if `/proc/self/fd/N` in a custom namespace
+    // resolves to a different inode), verify `fstat` identity and decline
+    // direct I/O on any mismatch.
     let direct = format!("/proc/self/fd/{}", file.as_raw_fd());
     let Ok(file) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(direct) else {
         return Err(Failure::Unavailable);
     };
+    let Ok(direct_meta) = crate::file_end::fstat_fd(file.as_raw_fd()) else {
+        return Err(Failure::Unavailable);
+    };
+    if !direct_meta.is_file() || direct_meta.id != orig_meta.id {
+        return Err(Failure::Unavailable);
+    }
     let threads = threads.min(len.div_ceil(PIECE)).max(1);
     struct Shared<'a, T> {
         pieces: core::iter::Enumerate<core::slice::ChunksMut<'a, T>>,
@@ -211,7 +225,9 @@ pub(crate) fn read<T: Send>(
     } else {
         std::thread::scope(|scope| {
             for _ in 1..threads {
-                scope.spawn(|| work(&mut Piece::new()));
+                if std::thread::Builder::new().spawn_scoped(scope, || work(&mut Piece::new())).is_err() {
+                    break;
+                }
             }
             work(mine);
         });
@@ -257,7 +273,13 @@ pub(crate) fn hash(mode: blake3::Mode, file: &std::fs::File, len: usize, threads
     let pieces = len.div_ceil(PIECE);
     // A slot a piece, as `read` shares them out. The last piece is the
     // message's last subtree, a value of its own kind: its slot stays unset.
-    let mut cvs = vec![Cv::unset(); pieces];
+    // Use fallible reservation so a huge sparse/virtual size hint falls back
+    // to streaming instead of aborting on OOM.
+    let mut cvs = Vec::new();
+    if cvs.try_reserve_exact(pieces).is_err() {
+        return Err(Failure::Unavailable);
+    }
+    cvs.resize(pieces, Cv::unset());
     let last = std::sync::OnceLock::new();
     {
         let tree = tree.clone().on_this_core();
@@ -273,7 +295,11 @@ pub(crate) fn hash(mode: blake3::Mode, file: &std::fs::File, len: usize, threads
     cvs.truncate(pieces - 1);
     // A layer's whole values pair up. An odd one out is the last
     // subtree's left sibling.
-    let mut next = vec![Cv::unset(); cvs.len() / 2];
+    let mut next = Vec::new();
+    if next.try_reserve_exact(cvs.len() / 2).is_err() {
+        return Err(Failure::Unavailable);
+    }
+    next.resize(cvs.len() / 2, Cv::unset());
     while cvs.len() > 1 {
         let pairs = cvs.len() / 2;
         tree.parent_cvs(&cvs[..2 * pairs], &mut next[..pairs]);

@@ -64,15 +64,13 @@ impl Rooms {
 
 /// The hash of `data` in `mode`, and its outboard appended to `out`. `cvs`
 /// is the caller's room for the tree's chaining values, kept from file to
-/// file.
-pub(crate) fn outboard(mode: blake3::Mode, data: &[u8], threads: usize, cvs: &mut Vec<Cv>, out: &mut Vec<u8>) -> blake3::Hash {
+/// file. Fails with `OutOfMemory` instead of aborting if the CV or node buffer
+/// cannot be reserved.
+pub(crate) fn outboard(mode: blake3::Mode, data: &[u8], threads: usize, cvs: &mut Vec<Cv>, out: &mut Vec<u8>) -> std::io::Result<blake3::Hash> {
     if data.len() <= GROUP {
-        return blake3::convenience::hash_with(mode, data);
+        return Ok(blake3::convenience::hash_with(mode, data));
     }
-    let done: Result<_, core::convert::Infallible> = build(mode, data.len(), cvs, out, |tree, cvs| Ok(group_cvs(tree, data, threads, cvs)));
-    match done {
-        Ok(hash) => hash,
-    }
+    build(mode, data.len(), cvs, out, || std::io::Error::from(std::io::ErrorKind::OutOfMemory), |tree, cvs| Ok(group_cvs(tree, data, threads, cvs)))
 }
 
 /// A layer of the tree: its whole subtrees' values, `whole` of them from
@@ -125,6 +123,7 @@ fn build<E>(
     len: usize,
     cvs: &mut Vec<Cv>,
     out: &mut Vec<u8>,
+    mut oom: impl FnMut() -> E,
     fill: impl FnOnce(&TreeHasher, &mut [Cv]) -> Result<LastCv, E>,
 ) -> Result<blake3::Hash, E> {
     assert!(len > GROUP);
@@ -134,10 +133,13 @@ fn build<E>(
     // then each layer of parents, down to the root's left child. Each
     // layer holds half the one below, so under two values a group in all.
     // Every slot starts unset, so one that no call fills is refused.
+    let target_cvs = groups.checked_mul(2).ok_or_else(&mut oom)?;
+    let out_bytes = (groups - 1).checked_mul(64).ok_or_else(&mut oom)?;
     cvs.clear();
-    cvs.resize(2 * groups, Cv::unset());
+    cvs.try_reserve_exact(target_cvs).map_err(|_| oom())?;
+    cvs.resize(target_cvs, Cv::unset());
     let last = fill(&tree, &mut cvs[..groups])?;
-    out.reserve(64 * (groups - 1));
+    out.try_reserve(out_bytes).map_err(|_| oom())?;
     Ok(finish_tree(&tree, len as u64, groups - 1, last, cvs, out))
 }
 
@@ -235,24 +237,31 @@ fn direct(
     out: &mut Vec<u8>,
 ) -> Result<blake3::Hash, crate::direct::Failure> {
     // `build` only mutates `out` after `fill(...)?` succeeds, so on `Err` `out` is untouched.
-    build(mode, len, cvs, out, |tree, cvs| {
-        // Many of these run at once, one a core: each on its own core's kernels.
-        let tree = tree.clone().on_this_core();
-        let groups = cvs.len();
-        let last = std::sync::OnceLock::new();
-        crate::direct::read(file, len, threads, mine, cvs, PIECE / GROUP, |i, bytes, cvs| {
-            for (g, cv) in cvs.iter_mut().enumerate() {
-                let group = i * (PIECE / GROUP) + g;
-                let bytes = &bytes[g * GROUP..bytes.len().min((g + 1) * GROUP)];
-                if group + 1 == groups {
-                    last.set(tree.last_cv((group << LEVEL) as u64, bytes)).expect("one thread reads the last group");
-                } else {
-                    *cv = tree.subtree_cv(LEVEL, group as u64, bytes);
+    build(
+        mode,
+        len,
+        cvs,
+        out,
+        || crate::direct::Failure::Err(std::io::Error::from(std::io::ErrorKind::OutOfMemory)),
+        |tree, cvs| {
+            // Many of these run at once, one a core: each on its own core's kernels.
+            let tree = tree.clone().on_this_core();
+            let groups = cvs.len();
+            let last = std::sync::OnceLock::new();
+            crate::direct::read(file, len, threads, mine, cvs, PIECE / GROUP, |i, bytes, cvs| {
+                for (g, cv) in cvs.iter_mut().enumerate() {
+                    let group = i * (PIECE / GROUP) + g;
+                    let bytes = &bytes[g * GROUP..bytes.len().min((g + 1) * GROUP)];
+                    if group + 1 == groups {
+                        last.set(tree.last_cv((group << LEVEL) as u64, bytes)).expect("one thread reads the last group");
+                    } else {
+                        *cv = tree.subtree_cv(LEVEL, group as u64, bytes);
+                    }
                 }
-            }
-        })?;
-        Ok(last.into_inner().expect("the last group was read"))
-    })
+            })?;
+            Ok(last.into_inner().expect("the last group was read"))
+        },
+    )
 }
 
 /// Each whole group's chaining value into its slot of `cvs` (a slot a
@@ -273,11 +282,19 @@ fn group_cvs(tree: &TreeHasher, data: &[u8], threads: usize, cvs: &mut [Cv]) -> 
     if threads == 1 {
         hash(0, &mut cvs[..whole]);
     } else {
-        std::thread::scope(|scope| {
-            for (t, part) in cvs[..whole].chunks_mut(a_thread).enumerate() {
-                let hash = &hash;
-                scope.spawn(move || hash(t * a_thread, part));
+        let chunks = std::sync::Mutex::new(cvs[..whole].chunks_mut(a_thread).enumerate());
+        let run = || {
+            while let Some((t, part)) = chunks.lock().unwrap().next() {
+                hash(t * a_thread, part);
             }
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..threads {
+                if std::thread::Builder::new().spawn_scoped(scope, run).is_err() {
+                    break;
+                }
+            }
+            run();
         });
     }
     tree.last_cv((whole << LEVEL) as u64, &data[whole * GROUP..])
@@ -594,14 +611,14 @@ pub(crate) mod test {
 
             for threads in [1, 3, 16] {
                 let mut plain = Vec::new();
-                let hash = outboard(blake3::Mode::Plain, data, threads, &mut cvs, &mut plain);
+                let hash = outboard(blake3::Mode::Plain, data, threads, &mut cvs, &mut plain).unwrap();
                 assert_eq!(hash.as_bytes(), &theirs_plain.root, "the hash, len={len} threads={threads}");
                 assert_eq!(hash, blake3::convenience::hash(data), "len={len}");
                 assert_eq!(plain, theirs_plain.data, "the outboard, len={len} threads={threads}");
                 assert_eq!(plain.len(), 64 * len.div_ceil(GROUP).saturating_sub(1), "a node a group but one, len={len}");
 
                 let mut keyed = Vec::new();
-                let hash = outboard(blake3::Mode::Keyed(&key), data, threads, &mut cvs, &mut keyed);
+                let hash = outboard(blake3::Mode::Keyed(&key), data, threads, &mut cvs, &mut keyed).unwrap();
                 assert_eq!(hash.as_bytes(), &theirs_keyed.root, "the keyed hash, len={len} threads={threads}");
                 assert_eq!(keyed, theirs_keyed.data, "the keyed outboard, len={len} threads={threads}");
             }
@@ -611,7 +628,7 @@ pub(crate) mod test {
             let data = &all[..len];
             let theirs = crate::bao_ref::create(data);
             let mut plain = Vec::new();
-            let hash = outboard(blake3::Mode::Plain, data, 3, &mut cvs, &mut plain);
+            let hash = outboard(blake3::Mode::Plain, data, 3, &mut cvs, &mut plain).unwrap();
             assert_eq!(hash.as_bytes(), &theirs.root, "threshold hash, len={len}");
             assert_eq!(plain, theirs.data, "threshold outboard, len={len}");
         }
@@ -623,12 +640,12 @@ pub(crate) mod test {
         assert_eq!(theirs_nu.data.len(), nu_ob_len, "non-uniform key outboard len vs golden");
         assert_eq!(crate::bao_ref::to_hex(&crate::bao_ref::hash_plain(&theirs_nu.data)), nu_ob_b3, "non-uniform key outboard digest vs golden");
         let mut got_nu = Vec::new();
-        let hash_nu = outboard(blake3::Mode::Keyed(&nu_key), &all[..nu_len], 3, &mut cvs, &mut got_nu);
+        let hash_nu = outboard(blake3::Mode::Keyed(&nu_key), &all[..nu_len], 3, &mut cvs, &mut got_nu).unwrap();
         assert_eq!(hash_nu.as_bytes(), &theirs_nu.root, "non-uniform key production root");
         assert_eq!(got_nu, theirs_nu.data, "non-uniform key production outboard");
         for &(len, want_hex) in BAO_TREE_0_17_0_RAW {
             let mut plain = Vec::new();
-            let _ = outboard(blake3::Mode::Plain, &all[..len], 1, &mut cvs, &mut plain);
+            let _ = outboard(blake3::Mode::Plain, &all[..len], 1, &mut cvs, &mut plain).unwrap();
             assert_eq!(crate::bao_ref::to_hex(&plain), want_hex, "raw bao-tree 0.17.0 outboard bytes, len={len}");
         }
     }
@@ -658,7 +675,7 @@ pub(crate) mod test {
             let file = std::fs::File::open(&path).unwrap();
             for mode in [blake3::Mode::Plain, blake3::Mode::Keyed(&key)] {
                 let mut want = Vec::new();
-                let hash = outboard(mode, &all[..len], 1, &mut cvs, &mut want);
+                let hash = outboard(mode, &all[..len], 1, &mut cvs, &mut want).unwrap();
                 for threads in [1, 3] {
                     let mut got = vec![0xee; 5];
                     assert!(matches!(direct(mode, &file, len, threads, &mut piece, &mut cvs, &mut got), Ok(h) if h == hash), "len={len} threads={threads}");
@@ -694,7 +711,7 @@ pub(crate) mod test {
         // Taken for cold, it is read directly, and a file under DIRECT_MIN is not.
         TAKE_FOR_COLD.with(|c| c.set(true));
         let mut want = Vec::new();
-        let hash = outboard(blake3::Mode::Plain, &all, 1, &mut cvs, &mut want);
+        let hash = outboard(blake3::Mode::Plain, &all, 1, &mut cvs, &mut want).unwrap();
         let mut got = Vec::new();
         assert!(matches!(
             outboard_direct(blake3::Mode::Plain, &file, all.len() as u64, 2, &mut made, &mut cvs, &mut got),
@@ -746,7 +763,7 @@ pub(crate) mod test {
             for &len in &lens {
                 let data = painted(len);
                 let mut want_out = Vec::new();
-                let want_hash = outboard(mode, &data, 1, &mut cvs_mem, &mut want_out);
+                let want_hash = outboard(mode, &data, 1, &mut cvs_mem, &mut want_out).unwrap();
                 for &(step, eintr_every) in &[(17, 5), (GROUP, 0), (65_536, 3)] {
                     let mut got_out = Vec::new();
                     let mut reader = Chunked { data: &data, step, eintr_every, calls: 0 };
