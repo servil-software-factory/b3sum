@@ -685,7 +685,7 @@ struct WarmLargePipe {
 
 impl WarmLargePipe {
     fn new(mode: blake3::Mode<'static>) -> Self {
-        Self { pipe: Pipeline::with_owners(mode, Limits { messages: 16, rooms: 0 }), in_flight: 0 }
+        Self { pipe: Pipeline::new(mode, Limits { messages: 16, rooms: 0 }), in_flight: 0 }
     }
 
     fn drain(&mut self, sink: &mut Sink<'_>) {

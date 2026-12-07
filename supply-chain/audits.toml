@@ -28,6 +28,12 @@ criteria = "agent-safe-to-deploy"
 version = "0.14.0+e639307ba389f1531b964764405094269eee6373"
 notes = "First-party Servil Software Factory release v0.14.0+blake3-9cc96b60fb87d75ad7773a848680f1e1b60ecca152222879ff8a91cdc77b60a7: cumulative cross-family RC audit (0 Critical/High), 19/19 CI, long-proofs, byte-identical crates.io archives."
 
+[[audits.blake3-servil]]
+who = "John Servil <john@servil.dev>"
+criteria = "agent-safe-to-deploy"
+version = "0.16.0+5df9c97022e6db0e6704569acae159002db9b052"
+notes = "First-party Servil Software Factory release v0.16.0+blake3-a03d783d115b53fa52af147087c1f6f6c2d550b4c01a868d2768868644a171d2: two-family cumulative RC delta audit plus pre-release hardening audit (0 blocking findings), release-check 13/13, long-proofs, byte-identical crates.io archives."
+
 [[audits.blake3-servil-core]]
 who = "John Servil <john@servil.dev>"
 criteria = "agent-safe-to-deploy"
@@ -40,6 +46,12 @@ criteria = "agent-safe-to-deploy"
 version = "0.14.0+e639307ba389f1531b964764405094269eee6373"
 notes = "First-party Servil Software Factory release v0.14.0+blake3-9cc96b60fb87d75ad7773a848680f1e1b60ecca152222879ff8a91cdc77b60a7: cumulative cross-family RC audit (0 Critical/High), 19/19 CI, long-proofs, zero third-party runtime deps, byte-identical crates.io archives."
 
+[[audits.blake3-servil-core]]
+who = "John Servil <john@servil.dev>"
+criteria = "agent-safe-to-deploy"
+version = "0.16.0+5df9c97022e6db0e6704569acae159002db9b052"
+notes = "First-party Servil Software Factory release v0.16.0+blake3-a03d783d115b53fa52af147087c1f6f6c2d550b4c01a868d2768868644a171d2: two-family cumulative RC delta audit plus pre-release hardening audit (0 blocking findings), release-check 13/13, long-proofs, zero third-party runtime deps, byte-identical crates.io archives."
+
 [[audits.blake3-servil-version]]
 who = "John Servil <john@servil.dev>"
 criteria = "agent-safe-to-deploy"
@@ -51,3 +63,10 @@ who = "John Servil <john@servil.dev>"
 criteria = "agent-safe-to-deploy"
 version = "0.14.0+e639307ba389f1531b964764405094269eee6373"
 notes = "First-party Servil Software Factory release v0.14.0+blake3-9cc96b60fb87d75ad7773a848680f1e1b60ecca152222879ff8a91cdc77b60a7: build-version metadata crate, zero runtime deps, byte-identical crates.io archives."
+
+
+[[audits.blake3-servil-version]]
+who = "John Servil <john@servil.dev>"
+criteria = "agent-safe-to-deploy"
+version = "0.16.0+5df9c97022e6db0e6704569acae159002db9b052"
+notes = "First-party Servil Software Factory release v0.16.0+blake3-a03d783d115b53fa52af147087c1f6f6c2d550b4c01a868d2768868644a171d2: build-version metadata crate, zero runtime deps, byte-identical crates.io archives."
