@@ -3,11 +3,11 @@
 <text x="190" y="30" font-size="17" font-weight="600" fill="#111827">Hashing a tree of 1000 files (1 MiB each)</text>
 <text x="190" y="52" font-size="13" fill="#4b5563">GB/s, log scale, faster &#8594;</text>
 <text x="180" y="104" font-size="13" fill="#111827" text-anchor="end" font-weight="600">b3sums (all cores)</text>
-<rect x="190" y="84" width="425.0" height="30" rx="3" fill="#7c3aed"/>
-<text x="623.0" y="104" font-size="13" fill="#111827">74.47 GB/s</text>
+<rect x="190" y="84" width="419.4" height="30" rx="3" fill="#7c3aed"/>
+<text x="617.4" y="104" font-size="13" fill="#111827">69.73 GB/s</text>
 <text x="180" y="148" font-size="13" fill="#111827" text-anchor="end" font-weight="600">b3sums (1 thread)</text>
-<rect x="190" y="128" width="226.4" height="30" rx="3" fill="#a78bfa"/>
-<text x="424.4" y="148" font-size="13" fill="#111827">7.19 GB/s</text>
+<rect x="190" y="128" width="225.0" height="30" rx="3" fill="#a78bfa"/>
+<text x="423.0" y="148" font-size="13" fill="#111827">7.07 GB/s</text>
 <text x="180" y="192" font-size="13" fill="#111827" text-anchor="end" font-weight="600">sha256sum</text>
 <rect x="190" y="172" width="115.2" height="30" rx="3" fill="#4a6fa5"/>
 <text x="313.2" y="192" font-size="13" fill="#111827">1.94 GB/s</text>
@@ -25,5 +25,5 @@
 <text x="503.3" y="310" font-size="10" fill="#6b7280" text-anchor="middle">20</text>
 <text x="581.1" y="310" font-size="10" fill="#6b7280" text-anchor="middle">50</text>
 <text x="640.0" y="310" font-size="10" fill="#6b7280" text-anchor="middle">100</text>
-<text x="190" y="318" font-size="10.5" fill="#6b7280">b3sums 0.12.0 on AMD EPYC 9255 (Zen 5), tmpfs warm cache, median of 7 interleaved rounds, 2026-11-30.</text>
+<text x="190" y="318" font-size="10.5" fill="#6b7280">b3sum 2ab7cca (blake3-servil 0.16.0), AMD EPYC 9255, tmpfs warm cache, median of 15 interleaved rounds, 2026-12-07.</text>
 </svg>

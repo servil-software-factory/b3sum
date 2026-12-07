@@ -24,7 +24,7 @@ def main():
         y += rh + gap
     for tick in (0.5, 1, 2, 5, 10, 20, 50, 100):
         out.append(f'<text x="{X(tick):.1f}" y="{y+6}" font-size="10" fill="#6b7280" text-anchor="middle">{tick:g}</text>')
-    out.append('<text x="190" y="318" font-size="10.5" fill="#6b7280">b3sums 0.12.0 on AMD EPYC 9255 (Zen 5), tmpfs warm cache, median of 7 interleaved rounds, 2026-11-30.</text>')
+    out.append('<text x="190" y="318" font-size="10.5" fill="#6b7280">b3sum 2ab7cca (blake3-servil 0.16.0), AMD EPYC 9255, tmpfs warm cache, median of 15 interleaved rounds, 2026-12-07.</text>')
     out.append('</svg>')
     open("docs/images/b3sum-epyc-1000-files.svg", "w").write("\n".join(out) + "\n")
     print("wrote docs/images/b3sum-epyc-1000-files.svg")

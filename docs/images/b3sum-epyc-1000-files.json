@@ -1,22 +1,22 @@
 {
   "b3sums (all cores)": {
-    "GBps": 74.47,
-    "median_s": 0.0141
+    "GBps": 69.73,
+    "median_s": 0.015
   },
   "b3sums (1 thread)": {
-    "GBps": 7.19,
-    "median_s": 0.1459
+    "GBps": 7.07,
+    "median_s": 0.1483
   },
   "sha256sum": {
     "GBps": 1.94,
-    "median_s": 0.5407
+    "median_s": 0.5401
   },
   "sha1sum": {
     "GBps": 2.03,
-    "median_s": 0.5163
+    "median_s": 0.5164
   },
   "md5sum": {
     "GBps": 0.71,
-    "median_s": 1.4678
+    "median_s": 1.4685
   }
 }
