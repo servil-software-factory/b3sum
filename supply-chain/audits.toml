@@ -64,7 +64,6 @@ criteria = "agent-safe-to-deploy"
 version = "0.14.0+e639307ba389f1531b964764405094269eee6373"
 notes = "First-party Servil Software Factory release v0.14.0+blake3-9cc96b60fb87d75ad7773a848680f1e1b60ecca152222879ff8a91cdc77b60a7: build-version metadata crate, zero runtime deps, byte-identical crates.io archives."
 
-
 [[audits.blake3-servil-version]]
 who = "John Servil <john@servil.dev>"
 criteria = "agent-safe-to-deploy"
