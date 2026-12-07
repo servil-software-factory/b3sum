@@ -25,5 +25,5 @@
 <text x="503.3" y="310" font-size="10" fill="#6b7280" text-anchor="middle">20</text>
 <text x="581.1" y="310" font-size="10" fill="#6b7280" text-anchor="middle">50</text>
 <text x="640.0" y="310" font-size="10" fill="#6b7280" text-anchor="middle">100</text>
-<text x="190" y="318" font-size="10.5" fill="#6b7280">b3sum 2ab7cca (blake3-servil 0.16.0), AMD EPYC 9255, tmpfs warm cache, median of 15 interleaved rounds, 2026-12-07.</text>
+<text x="20" y="318" font-size="10.5" fill="#6b7280">b3sum 2ab7cca (blake3-servil 0.16.0), AMD EPYC 9255, tmpfs warm cache, median of 15 interleaved rounds, 2026-12-07.</text>
 </svg>
