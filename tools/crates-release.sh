@@ -100,8 +100,9 @@ mkdir -p "$root/dist"
 for crate in "$stage"/out/*.crate; do
 	base=$(basename "$crate")
 	for f in "$base" "$base.sha256" "$base.b3"; do
-		tmp_dst="$root/dist/.$f.tmp.$$"
+		tmp_dst=$(mktemp "$root/dist/.$f.tmp.XXXXXX")
 		cp "$stage/out/$f" "$tmp_dst"
+		chmod 644 "$tmp_dst"
 		mv -f "$tmp_dst" "$root/dist/$f"
 	done
 done

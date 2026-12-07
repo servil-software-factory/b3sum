@@ -899,11 +899,45 @@ class CommandLine(Repository):
 
     def test_digest_bound_tag_is_accepted_on_version_commit(self):
         base_ver = self.tag[1:].split("+")[0]
-        b3_tag = f"v{base_ver}+blake3-" + "a" * 64
+        actual_b3 = ra.git_bolt_commit_id(self.repo, self.commit)
+        b3_tag = f"v{base_ver}+blake3-{actual_b3}"
         rel = ra.Release(b3_tag, repo=self.repo, commit=self.commit)
         self.assertEqual(rel.tag, b3_tag)
         self.assertEqual(rel.version, self.tag[1:])
         self.assertEqual(rel.commit, self.commit)
+
+    def test_digest_bound_tag_mismatch_is_rejected(self):
+        base_ver = self.tag[1:].split("+")[0]
+        actual_b3 = ra.git_bolt_commit_id(self.repo, self.commit)
+        flipped = ("0" if actual_b3[0] != "0" else "1") + actual_b3[1:]
+        bad_tag = f"v{base_ver}+blake3-{flipped}"
+        with self.assertRaises(ra.NotARelease) as ctx:
+            ra.Release(bad_tag, repo=self.repo, commit=self.commit)
+        self.assertIn("hashes to blake3-", str(ctx.exception))
+
+    def test_crate_rejects_parent_traversal_and_wrong_root_folder(self):
+        rel = ra.Release(self.tag, repo=self.repo, commit=self.commit)
+        # 1. Leading `..` component (passes os.path.normpath, must still be rejected).
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            info = tarfile.TarInfo("../Cargo.toml.orig")
+            info.size = 4
+            tar.addfile(info, io.BytesIO(b"abcd"))
+        self.assertEqual(ra.crate_problems(buf.getvalue(), rel), ["holds a file whose path is not plain"])
+        # 2. Directory entry containing `..`.
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            d = tarfile.TarInfo(f"core-{rel.version}/../evil")
+            d.type = tarfile.DIRTYPE
+            tar.addfile(d)
+        self.assertEqual(ra.crate_problems(buf.getvalue(), rel), ["holds a file whose path is not plain"])
+        # 3. Unexpected root folder not matching any `<crate>-<version>`.
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            info = tarfile.TarInfo("wrongroot-0.0.1/Cargo.toml.orig")
+            info.size = 4
+            tar.addfile(info, io.BytesIO(b"abcd"))
+        self.assertEqual(ra.crate_problems(buf.getvalue(), rel), ["holds unexpected package root folder (wrongroot-0.0.1)"])
 
 
 class Image(unittest.TestCase):

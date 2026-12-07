@@ -109,6 +109,184 @@ STAMP = re.compile(rb"\d+\.\d+\.\d+\+(?:[0-9a-f]{40}|dev)")
 CARGOS = (".cargo_vcs_info.json", "Cargo.toml", "Cargo.lock")
 
 
+_GIT_BOLT_CTX_FILE = "git-bolt 2026-11-28 file"
+_GIT_BOLT_CTX_DIR = "git-bolt 2026-11-28 directory"
+_GIT_BOLT_CTX_COMMIT = "git-bolt 2026-11-28 commit"
+_GIT_BOLT_STRIP_PREFIXES = (
+    b"tree ",
+    b"parent ",
+    b"bolt-tree ",
+    b"bolt-parent ",
+    b"bolt-gitlink ",
+    b"signet-tree ",
+    b"signet-parent ",
+    b"gpgsig ",
+    b"gpgsig-sha256 ",
+)
+
+
+def _git_cat(repo, obj_type, oid):
+    env = dict(os.environ, GIT_NO_REPLACE_OBJECTS="1")
+    out = subprocess.run(["git", "-C", repo, "cat-file", obj_type, oid], capture_output=True, env=env)
+    if out.returncode != 0:
+        raise NotARelease(f"could not read git {obj_type} {oid}: {out.stderr.decode(errors='replace').strip()}")
+    return out.stdout
+
+
+def _git_bolt_tree(repo, tree_oid, gitlinks, blob_cache, tree_cache, depth=0):
+    if depth > 4096:
+        raise NotARelease("git-bolt tree recursion depth exceeded")
+    cache_key = (tree_oid, tuple(sorted(gitlinks.items()))) if gitlinks else (tree_oid, ())
+    if cache_key in tree_cache:
+        return tree_cache[cache_key]
+    raw = _git_cat(repo, "tree", tree_oid)
+    oid_bytes = len(bytes.fromhex(tree_oid))
+    pos = 0
+    n = len(raw)
+    entries = []
+    seen_names = set()
+    while pos < n:
+        sp = raw.find(b" ", pos)
+        nul = raw.find(b"\x00", sp + 1) if sp >= 0 else -1
+        if sp < 0 or nul < 0 or nul + 1 + oid_bytes > n:
+            raise NotARelease(f"malformed git tree {tree_oid}")
+        mode_raw = raw[pos:sp]
+        mode_norm = mode_raw.lstrip(b"0") or b"0"
+        name = raw[sp + 1 : nul]
+        entry_oid_raw = raw[nul + 1 : nul + 1 + oid_bytes]
+        entry_oid = entry_oid_raw.hex()
+        pos = nul + 1 + oid_bytes
+        if not name or name in (b".", b"..") or b"/" in name or b"\x00" in name or name in seen_names:
+            raise NotARelease(f"invalid or duplicate entry name in git tree {tree_oid}")
+        seen_names.add(name)
+        if mode_norm == b"40000":
+            sub = _git_bolt_tree(repo, entry_oid, gitlinks, blob_cache, tree_cache, depth + 1)
+            entries.append(mode_norm + b" " + name + b"\x00" + sub)
+        elif mode_norm == b"160000":
+            if entry_oid in gitlinks:
+                entries.append(b"160000 " + name + b"\x00\x02" + bytes.fromhex(gitlinks[entry_oid]))
+            else:
+                tag_byte = b"\x01" if oid_bytes == 20 else b"\x03"
+                entries.append(b"160000 " + name + b"\x00" + tag_byte + entry_oid_raw)
+        else:
+            b3 = blob_cache.get(entry_oid)
+            if b3 is None:
+                b3 = blake3_ref.blake3_derive_key_bytes(_GIT_BOLT_CTX_FILE, _git_cat(repo, "blob", entry_oid))
+                blob_cache[entry_oid] = b3
+            entries.append(mode_norm + b" " + name + b"\x00" + b3)
+    digest = blake3_ref.blake3_derive_key_bytes(_GIT_BOLT_CTX_DIR, b"".join(entries))
+    tree_cache[cache_key] = digest
+    return digest
+
+
+def _parse_commit_headers(raw_commit):
+    sep = raw_commit.find(b"\n\n")
+    if sep >= 0:
+        header_bytes, body_bytes = raw_commit[:sep], raw_commit[sep + 2 :]
+    else:
+        header_bytes, body_bytes = raw_commit, None
+    lines = header_bytes.split(b"\n")
+    tree_oid = None
+    parents = []
+    bolt_trees = []
+    bolt_parents = []
+    bolt_gitlinks = {}
+    kept = []
+    stripping = False
+    for line in lines:
+        if line.startswith(b" "):
+            if not stripping:
+                kept.append(line)
+            continue
+        stripping = False
+        if line.startswith(b"tree "):
+            tree_oid = line[5:].decode("ascii")
+            stripping = True
+        elif line.startswith(b"parent "):
+            parents.append(line[7:].decode("ascii"))
+            stripping = True
+        elif line.startswith(b"bolt-tree blake3 "):
+            parts = line.decode("ascii", errors="replace").split(" ")
+            if len(parts) == 4:
+                bolt_trees.append((parts[2], parts[3]))
+            stripping = True
+        elif line.startswith(b"bolt-parent blake3 "):
+            parts = line.decode("ascii", errors="replace").split(" ")
+            if len(parts) == 3:
+                bolt_parents.append(parts[2])
+            stripping = True
+        elif line.startswith(b"bolt-gitlink blake3 "):
+            parts = line.decode("ascii", errors="replace").split(" ")
+            if len(parts) == 4:
+                bolt_gitlinks[parts[2]] = parts[3]
+            stripping = True
+        elif any(line.startswith(p) for p in _GIT_BOLT_STRIP_PREFIXES):
+            stripping = True
+        else:
+            kept.append(line)
+    return tree_oid, parents, bolt_trees, bolt_parents, bolt_gitlinks, kept, body_bytes
+
+
+def _canonical_commit_bytes(b3_tree_hex, b3_parents_hex, kept_lines, body_bytes):
+    out = bytearray()
+    out.extend(f"tree {b3_tree_hex}\n".encode("ascii"))
+    for p in b3_parents_hex:
+        out.extend(f"parent {p}\n".encode("ascii"))
+    for line in kept_lines:
+        out.extend(line)
+        out.append(0x0A)
+    if body_bytes is not None:
+        out.append(0x0A)
+        out.extend(body_bytes)
+    elif out:
+        del out[-1]
+    return bytes(out)
+
+
+def git_bolt_commit_id(repo, commit):
+    """Compute and verify a commit's canonical `git-bolt-blake3-v1` commit ID
+    (64 lowercase hex digits) using `tools/blake3_ref.py`. For a carrying
+    commit, independently recomputes `b3_tree` from raw Git objects, verifies
+    the `bolt-tree` header matches, and checks parent `bolt-parent` bindings
+    for parents present in the clone (works in both full and shallow clones)."""
+    blob_cache = {}
+    tree_cache = {}
+    commit_cache = {}
+
+    def compute(oid, depth=0):
+        if oid in commit_cache:
+            return commit_cache[oid]
+        raw = _git_cat(repo, "commit", oid)
+        tree_oid, parents, bolt_trees, bolt_parents, bolt_gitlinks, kept, body_bytes = _parse_commit_headers(raw)
+        if not tree_oid:
+            raise NotARelease(f"commit {oid} has no tree header")
+        actual_tree_hex = _git_bolt_tree(repo, tree_oid, bolt_gitlinks, blob_cache, tree_cache).hex()
+        is_carrying = bool(bolt_trees)
+        if is_carrying:
+            if len(bolt_trees) != 1 or bolt_trees[0] != (tree_oid, actual_tree_hex):
+                raise NotARelease(f"commit {oid} bolt-tree header does not match computed BLAKE3 tree {actual_tree_hex}")
+            if len(bolt_parents) != len(parents) or any(not re.fullmatch(r"[0-9a-f]{64}", p) for p in bolt_parents):
+                raise NotARelease(f"commit {oid} has malformed bolt-parent headers")
+            parent_b3s = bolt_parents
+            # For the top commit, also verify its immediate parent if present
+            # in the clone (handles both full clones and fetch-depth=2 CI builds).
+            if depth == 0:
+                for p_oid, expected_p_b3 in zip(parents, parent_b3s):
+                    probe = subprocess.run(["git", "-C", repo, "cat-file", "-e", f"{p_oid}^{{commit}}"], capture_output=True)
+                    if probe.returncode == 0:
+                        got_p = compute(p_oid, depth + 1)
+                        if got_p != expected_p_b3:
+                            raise NotARelease(f"commit {oid} bolt-parent {expected_p_b3} does not match parent {p_oid} ({got_p})")
+        else:
+            parent_b3s = [compute(p_oid, depth + 1) for p_oid in parents]
+        canon = _canonical_commit_bytes(actual_tree_hex, parent_b3s, kept, body_bytes)
+        cid = blake3_ref.blake3_derive_key_hex(_GIT_BOLT_CTX_COMMIT, canon)
+        commit_cache[oid] = cid
+        return cid
+
+    return compute(commit, 0)
+
+
 class NotARelease(Exception):
     """The tag is not a release's (vX.Y.Z+<code commit> on a version commit)."""
 
@@ -141,6 +319,11 @@ class Release:
         if parent is None:
             raise NotARelease(f"{tag} names commit {commit}, which has no parent: not a version commit")
         self.b3_pin = b3_pin
+        if b3_pin is not None:
+            expected_b3 = b3_pin.removeprefix("blake3-")
+            actual_b3 = git_bolt_commit_id(self.repo, commit)
+            if actual_b3 != expected_b3:
+                raise NotARelease(f"{tag} pins blake3-{expected_b3}, but commit {commit} hashes to blake3-{actual_b3}")
         self.version = f"{base_ver}+{parent}"
         more = self.stamp_problems(parent)
         if more:
@@ -399,18 +582,37 @@ def crate_problems(data, release, max_uncompressed_bytes=MAX_CRATE_UNCOMPRESSED_
                     files[m.name.split("/", 1)[1]] = content
         if odd:
             return [f"holds what is no plain file ({odd[0]})"]
-        # Every file once, and in the one folder Cargo packs a crate into: a
-        # second entry of a name, or one outside the folder, is a file some
-        # reader of the archive sees and this check would not.
-        counts = collections.Counter(names)
+        # Every member path (file or directory) must be plain, relative,
+        # free of `.` / `..` / empty segments, unique without file/dir
+        # collisions, and rooted inside the exact expected `<crate>-<version>`
+        # package folder.
+        all_norm_paths = []
+        folders_set = set()
+        for m in members:
+            raw_name = m.name
+            check_name = raw_name[:-1] if m.isdir() and raw_name.endswith("/") else raw_name
+            if not check_name or raw_name.startswith("/") or "\x00" in raw_name or "\\" in raw_name:
+                return ["holds a file whose path is not plain"]
+            parts = check_name.split("/")
+            if any(p in ("", ".", "..") for p in parts):
+                return ["holds a file whose path is not plain"]
+            if m.isfile() and os.path.normpath(raw_name) != raw_name:
+                return ["holds a file whose path is not plain"]
+            all_norm_paths.append(check_name)
+            if m.isfile():
+                folders_set.add(check_name.split("/", 1)[0] if "/" in check_name else "")
+            else:
+                folders_set.add(check_name.split("/", 1)[0])
+        counts = collections.Counter(all_norm_paths)
         twice = sorted(n for n, c in counts.items() if c > 1)
         if twice:
             return [f"holds {twice[0]} more than once"]
-        folders = sorted({n.split("/", 1)[0] if "/" in n else "" for n in names} | {m.name.split("/", 1)[0] for m in members if m.isdir()})
+        folders = sorted(folders_set)
         if len(folders) != 1 or not folders[0]:
             return [f"holds files outside one folder ({', '.join(f or 'the top' for f in folders)})"]
-        if any(os.path.normpath(n) != n or n.startswith("/") for n in names):
-            return ["holds a file whose path is not plain"]
+        expected_roots = {f"{release.crate(d)}-{release.version}" for d in CRATE_DIRS}
+        if folders[0] not in expected_roots:
+            return [f"holds unexpected package root folder ({folders[0]})"]
     for cargos in (".cargo_vcs_info.json", "Cargo.toml.orig"):
         if cargos not in files:
             return [f"has no {cargos}: not as Cargo packages a crate from a Git checkout"]

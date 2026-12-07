@@ -142,8 +142,9 @@ changing files.
 How much of the file is hashed depends on how `b3sum` takes it in:
 
 - **Read** (files under 512 KiB, standard input that is a pipe or a terminal,
-  every file with `--no-mmap`, and on Linux most files the page cache does not
-  hold): `b3sum` reads until
+  every file with `--no-mmap`, and most files the page cache does not hold —
+  note that `--outboard` on macOS maps regular files of 512 KiB or more unless
+  `--no-mmap` is set): `b3sum` reads until
   the system says
   the file has ended. The size the file reported at the start is not used.
   So a file that reports 0 bytes and has some (as under `/proc`) is hashed
@@ -151,10 +152,11 @@ How much of the file is hashed depends on how `b3sum` takes it in:
 - **Mapped** (other files of 512 KiB or more): `b3sum` hashes the bytes up to
   the size the file had when it was opened.
 
-Standard input that is a file (`b3sum < file`) is hashed as `b3sum file` is,
-read or mapped by the same rules, where it stands at the file's start; from
-any other place it is read, from there. Either way it is left at the file's
-end, as a stream read to its end is.
+For standard 32-byte digests, standard input that is a file (`b3sum < file`) is
+hashed as `b3sum file` is, read or mapped by the same rules, where it stands at
+the file's start; from any other place (and in extended-output or `--outboard`
+modes) it is streamed sequentially. Either way it is left at the file's end, as
+a stream read to its end is.
 
 Standard input is one stream, so name it once. Named again (`b3sum - -`), or
 by another of its names under `/dev` or `/proc` — absolute or relative to the
@@ -255,9 +257,9 @@ release scripts build from fresh `HEAD` clones.
 | Check | What it verifies | Known limits |
 |---|---|---|
 | `cargo nextest run --locked --release` | Unit, CLI, `--check`, `--outboard`, PTY, FD-budget, and `io_uring` tests on all three GitHub-hosted CI targets | Runs on GitHub-hosted VMs (not dedicated native fleet hardware); BLAKE3 kernel proofs live in `blake3-servil-core`, not this crate |
-| `python3 tools/b3sum_controls.py` | 18 staged planted-fault controls on Linux (fd/ring/mmap/cancel/bounds regressions) | Targeted regression controls, not full repository-wide mutation coverage |
+| `python3 tools/b3sum_controls.py` | 19 staged planted-fault controls on Linux (fd/ring/mmap/cancel/keyed/bounds regressions) | Targeted regression controls, not full repository-wide mutation coverage |
 | `python3 tools/unsafe_reasons.py` | Proximity check that shipped `unsafe` sites carry a `Sound:` comment and shipped `debug_assert*!` carries `Debug-only:` | Syntactic check; does not prove soundness of `unsafe` blocks |
-| `python3 tools/dependency_policy.py` & `controls` (`cargo-deny` / `cargo-vet`) | Dependency graph policy: the only third-party crate (`libc`) is exempted (not audited) in `supply-chain/config.toml`; `blake3-servil*` are first-party by policy and commit-pinned | Release packaging (`cargo package`) requires replacing the dev Git pin with a published `blake3-servil` version; Rust toolchains are version-selected via `rustup` rather than manifest-hash-pinned |
+| `python3 tools/dependency_policy.py` & `controls` (`cargo-deny` / `cargo-vet`) | Dependency graph policy: the only third-party crate (`libc`) is exempted (not audited) in `supply-chain/config.toml`; `blake3-servil*` are published registry dependencies checksummed in `Cargo.lock` and audited in `supply-chain/audits.toml` | Rust toolchains are version-selected via `rustup` rather than manifest-hash-pinned; `--keyed` retains the 32-byte key in process memory until exit without zeroization or core-dump suppression |
 
 This repository's code is written primarily by AI agents under human direction,
 reviewed across rounds, with explicit human approval required for tags and
@@ -271,7 +273,7 @@ cargo fmt --all -- --check
 cargo clippy --locked --bins -- -D warnings
 cargo nextest run --locked --release
 python3 tools/unsafe_reasons.py
-python3 tools/b3sum_controls.py         # Linux: 18 staged planted-fault controls
+python3 tools/b3sum_controls.py         # Linux: 19 staged planted-fault controls
 sh tools/ci-tools.sh cargo-deny cargo-vet
 python3 tools/test_dependency_policy.py
 python3 tools/dependency_policy.py

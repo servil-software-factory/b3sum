@@ -280,6 +280,18 @@ fn incremental_cargo_build_agrees_with_fresh_build_across_root_and_subdir_change
     let v_restored = assert_inc_matches_fresh("restored tracked root doc by write");
     assert_eq!(v_restored, format!("0.11.0+dev.{head}"));
 
+    // 5c. Removing a HEAD-tracked root file from the index (`git rm --cached`),
+    // rebuilding, then editing it on disk must still trigger Cargo and flip
+    // incremental to dirty (matching a fresh build).
+    git(&repo, &["rm", "--cached", "-q", "README.md"]);
+    let v_uncached = assert_inc_matches_fresh("git rm --cached README.md");
+    assert_eq!(v_uncached, format!("0.11.0+dev.{head}"));
+    fs::write(repo.join("README.md"), "tracked root doc\nedited after rm --cached\n").unwrap();
+    let v_after_uncached_edit = assert_inc_matches_fresh("edited README.md after git rm --cached");
+    assert!(v_after_uncached_edit.starts_with(&format!("0.11.0+dev.{head}.dirty.")), "got {v_after_uncached_edit}");
+    fs::write(repo.join("README.md"), "tracked root doc\n").unwrap();
+    git(&repo, &["add", "README.md"]);
+
     // 6. Exported foreign `GIT_DIR` must NOT spoof `build_version`'s commit.
     let foreign = root.path().join("foreign");
     fs::create_dir_all(&foreign).unwrap();

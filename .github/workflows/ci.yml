@@ -63,9 +63,9 @@ jobs:
           python3 tools/smoke_user_env.py target/release/b3sum
       - name: Debug locked build check
         run: cargo build --locked
-      - name: Package check (crates.io dry-run)
+      - name: Package check (crates.io verified build)
         if: runner.os == 'Linux' && matrix.target.name == 'x86_64-unknown-linux-gnu'
-        run: cargo package --locked --no-verify
+        run: cargo package --locked
       - name: Safety controls (Linux)
         if: runner.os == 'Linux'
         env:

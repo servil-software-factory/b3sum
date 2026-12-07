@@ -12,19 +12,18 @@ set -eu
 want() { sed -n "s/^$1 //p" tools/b3sum-release.toolchain; }
 export DEBIAN_FRONTEND=noninteractive
 apt="apt-get -q -o Acquire::Retries=3 -o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60"
-$apt update
-$apt install -y --no-install-recommends ca-certificates git curl clang file python3
-# The C library the toolchain file names: from Ubuntu's archive while it
-# is the current one there, and after that from the archive's snapshot of
-# the day the file names.
+snapshot=$(want apt-snapshot)
 libc=$(want libc6-dev)
-libc="libc6-dev=$libc libc-dev-bin=$libc libc6=$libc libc-bin=$libc"
-# shellcheck disable=SC2086
-$apt install -y --no-install-recommends --allow-downgrades $libc || {
-	$apt update --snapshot "$(want apt-snapshot)"
-	# shellcheck disable=SC2086
-	$apt install -y --no-install-recommends --allow-downgrades --snapshot "$(want apt-snapshot)" $libc
-}
+# Bootstrap TLS roots first (the bare base image ships without ca-certificates,
+# which https://snapshot.ubuntu.com requires), then install every build package
+# (clang, CRT/libgcc, binutils, and libc6-dev) from the pinned snapshot so
+# independent rebuilds use the exact same compiler, linker, and C library.
+$apt update
+$apt install -y --no-install-recommends ca-certificates
+$apt update --snapshot "$snapshot"
+$apt install -y --no-install-recommends --allow-downgrades --snapshot "$snapshot" \
+	git curl clang binutils file python3 \
+	"libc6-dev=$libc" "libc-dev-bin=$libc" "libc6=$libc" "libc-bin=$libc"
 case "$(uname -m)" in
 	x86_64)  rustup_arch=x86_64-unknown-linux-gnu;  rustup_sha=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55 ;;
 	aarch64) rustup_arch=aarch64-unknown-linux-gnu; rustup_sha=9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282 ;;

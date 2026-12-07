@@ -23,6 +23,8 @@ CHUNK_START = 1 << 0
 CHUNK_END = 1 << 1
 PARENT = 1 << 2
 ROOT = 1 << 3
+DERIVE_KEY_CONTEXT = 1 << 5
+DERIVE_KEY_MATERIAL = 1 << 6
 
 BLOCK_LEN = 64
 CHUNK_LEN = 1024
@@ -98,30 +100,32 @@ def _compress(cv, block, block_len, counter, flags):
     )
 
 
-def _chunk_output(chunk, counter):
+def _chunk_output(chunk, counter, key_words=IV, flags=0):
     """Compress all blocks of `chunk` (0..=1024 bytes) before its final output."""
-    cv = IV
+    cv = key_words
     n = len(chunk)
     offset = 0
-    block_flags = CHUNK_START
+    block_flags = flags | CHUNK_START
     while n - offset > BLOCK_LEN:
         cv = _compress(cv, chunk[offset : offset + BLOCK_LEN], BLOCK_LEN, counter, block_flags)
         offset += BLOCK_LEN
-        block_flags = 0
+        block_flags = flags
     tail = bytes(chunk[offset:])
     padded = tail + b"\x00" * (BLOCK_LEN - len(tail))
     return cv, padded, len(tail), counter, block_flags | CHUNK_END
 
 
-def _parent_output(left_cv, right_cv):
+def _parent_output(left_cv, right_cv, key_words=IV, flags=0):
     block = _U32_8.pack(*left_cv) + _U32_8.pack(*right_cv)
-    return IV, block, BLOCK_LEN, 0, PARENT
+    return key_words, block, BLOCK_LEN, 0, flags | PARENT
 
 
 class Hasher:
-    """Streaming standard BLAKE3 hasher (32-byte digest)."""
+    """Streaming standard / derive-key BLAKE3 hasher (32-byte digest)."""
 
-    def __init__(self):
+    def __init__(self, key_words=IV, flags=0):
+        self._key_words = key_words
+        self._flags = flags
         self._stack = []
         self._buf = bytearray()
         self._chunk_counter = 0
@@ -129,7 +133,7 @@ class Hasher:
     def _add_chunk_cv(self, cv, total_chunks):
         while (total_chunks & 1) == 0:
             left = self._stack.pop()
-            cv = _compress(*_parent_output(left, cv))
+            cv = _compress(*_parent_output(left, cv, self._key_words, self._flags))
             total_chunks >>= 1
         self._stack.append(cv)
 
@@ -141,7 +145,7 @@ class Hasher:
             # Flush a full buffered chunk only once more bytes arrive so the
             # final chunk stays in `_buf` for ROOT finalization.
             if len(self._buf) == CHUNK_LEN and n > 0:
-                cv = _compress(*_chunk_output(self._buf, self._chunk_counter))
+                cv = _compress(*_chunk_output(self._buf, self._chunk_counter, self._key_words, self._flags))
                 self._chunk_counter += 1
                 self._add_chunk_cv(cv, self._chunk_counter)
                 self._buf.clear()
@@ -151,33 +155,48 @@ class Hasher:
             pos += take
         while n - pos > CHUNK_LEN:
             if self._buf:
-                cv = _compress(*_chunk_output(self._buf, self._chunk_counter))
+                cv = _compress(*_chunk_output(self._buf, self._chunk_counter, self._key_words, self._flags))
                 self._chunk_counter += 1
                 self._add_chunk_cv(cv, self._chunk_counter)
                 self._buf.clear()
-            cv = _compress(*_chunk_output(view[pos : pos + CHUNK_LEN], self._chunk_counter))
+            cv = _compress(*_chunk_output(view[pos : pos + CHUNK_LEN], self._chunk_counter, self._key_words, self._flags))
             self._chunk_counter += 1
             self._add_chunk_cv(cv, self._chunk_counter)
             pos += CHUNK_LEN
         if pos < n:
             if len(self._buf) == CHUNK_LEN:
-                cv = _compress(*_chunk_output(self._buf, self._chunk_counter))
+                cv = _compress(*_chunk_output(self._buf, self._chunk_counter, self._key_words, self._flags))
                 self._chunk_counter += 1
                 self._add_chunk_cv(cv, self._chunk_counter)
                 self._buf.clear()
             self._buf.extend(view[pos:])
 
     def digest(self):
-        out = _chunk_output(self._buf, self._chunk_counter)
+        out = _chunk_output(self._buf, self._chunk_counter, self._key_words, self._flags)
         for left in reversed(self._stack):
             right_cv = _compress(*out)
-            out = _parent_output(left, right_cv)
+            out = _parent_output(left, right_cv, self._key_words, self._flags)
         cv, block, block_len, counter, flags = out
         root = _compress(cv, block, block_len, counter, flags | ROOT)
         return _U32_8.pack(*root)
 
     def hexdigest(self):
         return self.digest().hex()
+
+
+def blake3_derive_key_bytes(context, data):
+    """BLAKE3 key-derivation mode (`derive_key`), returning 32 raw bytes."""
+    ctx_bytes = context.encode("utf-8") if isinstance(context, str) else context
+    ctx_h = Hasher(IV, DERIVE_KEY_CONTEXT)
+    ctx_h.update(ctx_bytes)
+    ctx_key = _U32_8.unpack(ctx_h.digest())
+    h = Hasher(ctx_key, DERIVE_KEY_MATERIAL)
+    h.update(data)
+    return h.digest()
+
+
+def blake3_derive_key_hex(context, data):
+    return blake3_derive_key_bytes(context, data).hex()
 
 
 def blake3_bytes(data):

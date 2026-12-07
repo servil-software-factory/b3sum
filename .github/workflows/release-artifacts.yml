@@ -100,7 +100,7 @@ jobs:
       # created owned by the runner user and fast-fails before the
       # container build.
       - name: Package b3sums crate from the verified commit
-        run: sh tools/crates-release.sh --no-verify
+        run: sh tools/crates-release.sh
       - name: Build static Linux binary in pinned container
         run: docker run --rm -v "$PWD":/src -w /src "$(sed -n 's/^image //p' tools/b3sum-release.toolchain)" sh tools/b3sum-release-container.sh
       - name: Upload rebuilt release artifacts

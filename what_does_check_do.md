@@ -21,13 +21,16 @@ document describes all of these edge cases in detail.
 > confusing enough that `--check` is not recommended as a security tool in
 > new code.
 
-An expected digest needs a trusted source: a checkfile an attacker can
+An expected digest needs an authenticated source: a checkfile an attacker can
 rewrite cannot authenticate the files it names. `--check` fails if any
 checkfile is empty, any line is invalid, any read fails or any digest
 mismatches. It also fails on an output error. Removing only some entries
 from a checkfile can still leave a successful check of the remainder.
 Hash stable files or a filesystem snapshot; concurrent writes are not
-made atomic by hashing.
+made atomic by hashing. Like `sha256sum --check`, checkfile entries are
+unrestricted read paths (absolute paths, `..`, symlinks, FIFOs, and device
+nodes are accepted); when verifying manifests from external sources, run
+`b3sum --no-mmap --check` under a low-privilege sandbox with a deadline.
 
 ## The simple case
 

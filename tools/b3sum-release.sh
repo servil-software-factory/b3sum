@@ -116,18 +116,34 @@ if [ -n "$version" ]; then
 	python3 "$build/source/tools/release_artifacts.py" "v$version" "$staged_bin" --commit "$commit"
 fi
 # The binary checks itself against BLAKE3's published digest of nothing,
-# then both .sha256 and .b3 are written independently of the binary under
-# check (tools/blake3_ref.py from the clone) and cross-checked against it.
-test "$(printf '' | "$staged_bin" --no-names)" = af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262
+# verifying both exit status (under `set -e`) and exact stdout bytes
+# including trailing LF, then both .sha256 and .b3 are written independently
+# of the binary under check (tools/blake3_ref.py from the clone) and
+# cross-checked against it.
+printf '%s\n' "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262" > "$stage/empty.want"
+printf '' | "$staged_bin" --no-names > "$stage/empty.out"
+cmp -s "$stage/empty.out" "$stage/empty.want"
 (cd "$stage" && { sha256sum "$name" 2>/dev/null || shasum -a 256 "$name"; } > "$name.sha256")
 (cd "$stage" && python3 "$build/source/tools/blake3_ref.py" "$name" > "$name.b3")
-test "$(cd "$stage" && "$staged_bin" "$name")" = "$(cat "$stage/$name.b3")"
+(cd "$stage" && "$staged_bin" "$name" > "$stage/self.out")
+cmp -s "$stage/self.out" "$stage/$name.b3"
+# Verify the Linux release binary is statically linked (no ELF PT_INTERP).
+if command -v readelf >/dev/null 2>&1; then
+	if readelf -l "$staged_bin" | grep -q 'INTERP'; then
+		echo "b3sum-release: $staged_bin has a dynamic ELF interpreter (not static)" >&2
+		exit 1
+	fi
+fi
 
-# Publish verified artifacts atomically into `dist/`.
+# Publish verified artifacts atomically into `dist/` using exclusive temp files.
 mkdir -p dist
 for ext in "" ".sha256" ".b3"; do
-	tmp="dist/.${name}${ext}.tmp.$$"
+	tmp=$(mktemp "dist/.${name}${ext}.tmp.XXXXXX")
 	cp "$stage/${name}${ext}" "$tmp"
+	chmod 644 "$tmp"
+	if [ -z "$ext" ]; then
+		chmod 755 "$tmp"
+	fi
 	mv -f "$tmp" "dist/${name}${ext}"
 done
 out="dist/$name"

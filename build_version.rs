@@ -150,13 +150,19 @@ pub fn build_version(krate: &Path, version: &str, scratch: &Path) -> (String, Ve
     // untracked file under tracked top-level subdirectories (e.g. `src/`,
     // `tests/`, `tools/`), excluding untracked scratch files at the repo root
     // that Cargo cannot watch without recursively watching `target/`.
+    let head_raw = git_bytes(dir, &["ls-tree", "-r", "-z", "--name-only", "HEAD"], None, None).unwrap_or_default();
     let cached_raw = git_bytes(dir, &["ls-files", "-z", "--cached"], None, None).unwrap_or_default();
+    let mut watched_paths: Vec<u8> = Vec::with_capacity(head_raw.len() + cached_raw.len() + 2);
     let mut cached_existing = Vec::new();
     let mut tracked_top_dirs: BTreeSet<Vec<u8>> = BTreeSet::new();
-    for raw in cached_raw.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+    for raw in head_raw.split(|&b| b == 0).chain(cached_raw.split(|&b| b == 0)).filter(|s| !s.is_empty()) {
+        watched_paths.extend_from_slice(raw);
+        watched_paths.push(0);
         if let Some(slash) = raw.iter().position(|&b| b == b'/') {
             tracked_top_dirs.insert(raw[..slash].to_vec());
         }
+    }
+    for raw in cached_raw.split(|&b| b == 0).filter(|s| !s.is_empty()) {
         if dir.join(OsStr::from_bytes(raw)).symlink_metadata().is_ok() {
             cached_existing.extend_from_slice(raw);
             cached_existing.push(0);
@@ -204,7 +210,7 @@ pub fn build_version(krate: &Path, version: &str, scratch: &Path) -> (String, Ve
         (true, false) => format!("{version}.{commit}"),
         (false, _) => format!("{version}.{commit}.dirty{}", tree.map_or(String::new(), |t| format!(".{t}"))),
     };
-    (name, watched(dir, &git_dir, &common, &cached_raw, &existing_top_dirs))
+    (name, watched(dir, &git_dir, &common, &watched_paths, &existing_top_dirs))
 }
 
 /// Minimal strict RFC 8259 JSON parser for `.cargo_vcs_info.json`:
