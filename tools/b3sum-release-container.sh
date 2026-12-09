@@ -11,17 +11,30 @@
 set -eu
 want() { sed -n "s/^$1 //p" tools/b3sum-release.toolchain; }
 export DEBIAN_FRONTEND=noninteractive
-apt="apt-get -q -o Acquire::Retries=3 -o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60"
+apt="apt-get -q -o Acquire::Retries=6 -o Acquire::http::Timeout=60 -o Acquire::https::Timeout=60"
+retry_apt() {
+	attempt=1
+	delay=5
+	while ! "$@"; do
+		if [ "$attempt" -ge 5 ]; then
+			return 1
+		fi
+		echo "b3sum-release-container: apt attempt $attempt failed; retrying in ${delay}s..." >&2
+		sleep "$delay"
+		attempt=$((attempt + 1))
+		delay=$((delay * 2))
+	done
+}
 snapshot=$(want apt-snapshot)
 libc=$(want libc6-dev)
 # Bootstrap TLS roots first (the bare base image ships without ca-certificates,
 # which https://snapshot.ubuntu.com requires), then install every build package
 # (clang, CRT/libgcc, binutils, and libc6-dev) from the pinned snapshot so
 # independent rebuilds use the exact same compiler, linker, and C library.
-$apt update
-$apt install -y --no-install-recommends ca-certificates
-$apt update --snapshot "$snapshot"
-$apt install -y --no-install-recommends --allow-downgrades --snapshot "$snapshot" \
+retry_apt $apt -o APT::Update::Error-Mode=any update
+retry_apt $apt install -y --no-install-recommends ca-certificates
+retry_apt $apt -o APT::Update::Error-Mode=any update --snapshot "$snapshot"
+retry_apt $apt install -y --no-install-recommends --allow-downgrades --snapshot "$snapshot" \
 	git curl clang binutils file python3 \
 	"libc6-dev=$libc" "libc-dev-bin=$libc" "libc6=$libc" "libc-bin=$libc"
 case "$(uname -m)" in

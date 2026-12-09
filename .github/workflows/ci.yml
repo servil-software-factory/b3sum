@@ -7,6 +7,9 @@ on:
   push:
     branches: [main, next]
   pull_request:
+  schedule:
+    - cron: '0 7 * * 0'
+  workflow_dispatch:
 
 jobs:
   supply_chain:
@@ -86,6 +89,7 @@ jobs:
 
   b3sum_release_build:
     name: b3sum release build (${{ matrix.runner }})
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
