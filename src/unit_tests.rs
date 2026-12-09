@@ -910,7 +910,7 @@ fn post_open_forbidden_stream_guard_rejects_swapped_descriptor() {
     let forbid = crate::file_end::fstat_fd(_rw.as_raw_fd()).unwrap().id;
     assert!(!crate::file_end::path_matches_stream(&ordinary, forbid), "pre-open path check must NOT match ordinary file");
 
-    let err = crate::file_end::open_checked_with(&ordinary, Some(forbid), |_| std::fs::File::open(&fifo)).unwrap_err();
+    let err = crate::file_end::open_checked_with(&ordinary, Some(forbid), |_| Ok(std::fs::File::open(&fifo)?)).unwrap_err();
     assert!(err.to_string().contains("checkfile is a stream"), "post-open fstat guard must reject swapped stream, got {err}");
 }
 

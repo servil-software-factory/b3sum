@@ -109,6 +109,15 @@ fn split_long_eq(arg: &OsStr) -> Option<(&str, OsString)> {
     Some((name, val))
 }
 
+fn reject_conflicts(flag: &str, conflicts: &[(bool, &str)]) -> Result<(), String> {
+    for &(present, other) in conflicts {
+        if present {
+            return Err(format!("the argument '{flag}' cannot be used with '{other}'"));
+        }
+    }
+    Ok(())
+}
+
 fn reject_duplicate(flag: &str, seen: bool) -> Result<(), String> {
     if seen { Err(format!("the argument '{flag}' cannot be used multiple times")) } else { Ok(()) }
 }
@@ -284,39 +293,35 @@ where
     if keyed && file.is_empty() {
         return Err("the following required arguments were not provided:\n  <FILE>...".to_owned());
     }
-    if derive_key.is_some() && keyed {
-        return Err("the argument '--derive-key <CONTEXT>' cannot be used with '--keyed'".to_owned());
+    if derive_key.is_some() {
+        reject_conflicts("--derive-key <CONTEXT>", &[(keyed, "--keyed")])?;
     }
-    if raw && tag {
-        return Err("the argument '--raw' cannot be used with '--tag'".to_owned());
+    if raw {
+        reject_conflicts("--raw", &[(tag, "--tag")])?;
     }
     if check {
-        for (present, other) in [
-            (derive_key.is_some(), "--derive-key <CONTEXT>"),
-            (keyed, "--keyed"),
-            (length.is_some(), "--length <LEN>"),
-            (raw, "--raw"),
-            (tag, "--tag"),
-            (no_names, "--no-names"),
-            (seek.is_some(), "--seek <SEEK>"),
-            (outboard.is_some(), "--outboard <DIR>"),
-        ] {
-            if present {
-                return Err(format!("the argument '--check' cannot be used with '{other}'"));
-            }
-        }
+        reject_conflicts(
+            "--check",
+            &[
+                (derive_key.is_some(), "--derive-key <CONTEXT>"),
+                (keyed, "--keyed"),
+                (length.is_some(), "--length <LEN>"),
+                (raw, "--raw"),
+                (tag, "--tag"),
+                (no_names, "--no-names"),
+                (seek.is_some(), "--seek <SEEK>"),
+                (outboard.is_some(), "--outboard <DIR>"),
+            ],
+        )?;
     }
     if quiet && !check {
         return Err("the following required arguments were not provided:\n  --check".to_owned());
     }
     if outboard.is_some() {
-        for (present, other) in
-            [(derive_key.is_some(), "--derive-key <CONTEXT>"), (length.is_some(), "--length <LEN>"), (raw, "--raw"), (seek.is_some(), "--seek <SEEK>")]
-        {
-            if present {
-                return Err(format!("the argument '--outboard <DIR>' cannot be used with '{other}'"));
-            }
-        }
+        reject_conflicts(
+            "--outboard <DIR>",
+            &[(derive_key.is_some(), "--derive-key <CONTEXT>"), (length.is_some(), "--length <LEN>"), (raw, "--raw"), (seek.is_some(), "--seek <SEEK>")],
+        )?;
     }
 
     let files = if file.is_empty() { vec![PathBuf::from("-")] } else { file };

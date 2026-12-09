@@ -116,27 +116,6 @@ pub(crate) fn hash_single_cold_large_file_1t(args: &Args, file: &File, hint_size
     out
 }
 
-/// Count numeric file descriptors currently open below `nofile_cap` via
-/// `/proc/self/fd` (excluding the directory FD held by `read_dir` itself), so
-/// worker/ring descriptor budgets account for inherited open FDs without
-/// letting FDs above a lowered soft limit throttle capacity. Returns
-/// `None` if `/proc/self/fd` is unavailable or yields an incomplete census.
-fn count_open_fds_below(nofile_cap: usize) -> Option<usize> {
-    let entries = std::fs::read_dir("/proc/self/fd").ok()?;
-    let mut below = 0usize;
-    for entry in entries {
-        let entry = entry.ok()?;
-        let name = entry.file_name();
-        if let Some(fd) = name.to_str().and_then(|s| s.parse::<usize>().ok())
-            && fd < nofile_cap
-        {
-            below += 1;
-        }
-    }
-    // `read_dir` itself opened one FD below `nofile_cap` to enumerate the dir.
-    Some(below.saturating_sub(1))
-}
-
 /// Size multi-file I/O worker count and per-ring slot depth from the effective
 /// `RLIMIT_NOFILE` cap and live open-FD count below that cap. Falls back
 /// conservatively to `(1, 1)` when the live FD census is unknown so workers
@@ -157,23 +136,9 @@ fn size_ring_workers(nofile_cap: usize, open_fds: Option<usize>, desired_io_thre
 /// effective `RLIMIT_NOFILE` soft limit so callers can size worker count and
 /// ring slot depth within the process descriptor budget.
 fn grow_descriptor_table(descriptors: usize) -> usize {
-    let want = descriptors.next_power_of_two().max(64) as libc::rlim_t;
-    let mut rlim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-    // Sound: `rlim` is a valid stack `libc::rlimit` pointer.
-    let cap = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } == 0 {
-        if rlim.rlim_cur < want && rlim.rlim_max > rlim.rlim_cur {
-            let raised = want.min(rlim.rlim_max);
-            let try_rlim = libc::rlimit { rlim_cur: raised, rlim_max: rlim.rlim_max };
-            // Sound: `try_rlim` is a valid stack `libc::rlimit` pointer.
-            if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &try_rlim) } == 0 {
-                rlim.rlim_cur = raised;
-            }
-        }
-        rlim.rlim_cur
-    } else {
-        1024
-    };
-    let target = i32::try_from(want.min(cap).saturating_sub(1).min(i32::MAX as libc::rlim_t)).expect("clamped to i32::MAX");
+    let want = descriptors.next_power_of_two().max(64);
+    let cap = file_end::raise_nofile_limit(want).unwrap_or(1024);
+    let target = i32::try_from(want.min(cap).saturating_sub(1).min(i32::MAX as usize)).expect("clamped to i32::MAX");
     if target >= 63 {
         // F_DUPFD takes the lowest free number from `target` up, so it
         // never lands on a descriptor the caller gave this process
@@ -191,7 +156,7 @@ fn grow_descriptor_table(descriptors: usize) -> usize {
             }
         }
     }
-    usize::try_from(cap).unwrap_or(usize::MAX)
+    cap
 }
 
 #[inline]
@@ -854,7 +819,7 @@ impl ColdRingState {
                     if st.buf.len() <= WARM_BATCH_MAX_FILE {
                         warm_batch.push_slice(st.file_idx, &st.buf, mode, sink);
                     } else {
-                        let h = crate::hash_slice_local(mode, &st.buf);
+                        let h = blake3::convenience::hash_with(mode, &st.buf);
                         sink.put(st.file_idx, Ok(h));
                     }
                 }
@@ -935,7 +900,7 @@ pub(crate) fn hash_paths(
     // open inherited FDs below `nofile_cap` plus 3 spares for ring/misc,
     // collapsing to `(1, 1)` if the census is unavailable or to 1 reader when
     // free slots are tight so EMFILE draining always reclaims its own slots.
-    let (io_threads, slots_per_ring) = size_ring_workers(nofile_cap, count_open_fds_below(nofile_cap), desired_io_threads, desired_slots);
+    let (io_threads, slots_per_ring) = size_ring_workers(nofile_cap, file_end::count_open_fds_below(nofile_cap), desired_io_threads, desired_slots);
 
     let _file_threads_guard = args.num_threads.map(|_| crate::FileThreadsGuard::enter(io_threads));
 

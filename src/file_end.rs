@@ -595,6 +595,53 @@ pub(crate) fn path_matches_stream(path: &Path, stream: StreamId) -> bool {
     })
 }
 
+/// Raise soft `RLIMIT_NOFILE` toward `rlim_max` up to `want` (clamped on macOS
+/// to `10_240`), returning the resulting effective soft limit (`None` if
+/// `getrlimit` itself fails).
+pub(crate) fn raise_nofile_limit(want: usize) -> Option<usize> {
+    let mut rlim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // Sound: `rlim` is a valid stack `libc::rlimit` pointer.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } != 0 {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    let want_limit = (want as libc::rlim_t).min(10_240);
+    #[cfg(not(target_os = "macos"))]
+    let want_limit = want as libc::rlim_t;
+    if rlim.rlim_cur < want_limit && rlim.rlim_max > rlim.rlim_cur {
+        let raised = want_limit.min(rlim.rlim_max);
+        let try_rlim = libc::rlimit { rlim_cur: raised, rlim_max: rlim.rlim_max };
+        // Sound: `try_rlim` is a valid stack `libc::rlimit` pointer.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &try_rlim) } == 0 {
+            rlim.rlim_cur = raised;
+        }
+    }
+    Some(usize::try_from(rlim.rlim_cur).unwrap_or(usize::MAX))
+}
+
+/// Count numeric file descriptors currently open below `nofile_cap` via
+/// `/proc/self/fd` (Linux) or `/dev/fd` (macOS), excluding the directory FD
+/// held by `read_dir` itself. Returns `None` if the directory is unavailable
+/// or yields an incomplete census.
+pub(crate) fn count_open_fds_below(nofile_cap: usize) -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    let fd_dir = "/proc/self/fd";
+    #[cfg(target_os = "macos")]
+    let fd_dir = "/dev/fd";
+    let entries = std::fs::read_dir(fd_dir).ok()?;
+    let mut below = 0usize;
+    for entry in entries {
+        let entry = entry.ok()?;
+        if let Some(fd) = entry.file_name().to_str().and_then(|s| s.parse::<usize>().ok())
+            && fd < nofile_cap
+        {
+            below += 1;
+        }
+    }
+    // `read_dir` itself opened one FD below `nofile_cap` to enumerate the directory.
+    Some(below.saturating_sub(1))
+}
+
 /// Raise soft `RLIMIT_NOFILE` toward `rlim_max` when needed, count live open
 /// file descriptors below the resulting cap, and bound multi-file worker
 /// concurrency so concurrent opens never trip `EMFILE` on valid inputs.
@@ -604,44 +651,10 @@ pub(crate) fn cap_file_workers(desired: usize, fds_per_worker: usize, reserve_fd
     }
     let fds_per_worker = fds_per_worker.max(1);
     let need = desired.saturating_mul(fds_per_worker).saturating_add(reserve_fds).saturating_add(16);
-    let mut rlim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-    // Sound: `rlim` is a valid stack `libc::rlimit` pointer.
-    let cap = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) } == 0 {
-        #[cfg(target_os = "macos")]
-        let want_limit = (need as libc::rlim_t).min(10_240);
-        #[cfg(not(target_os = "macos"))]
-        let want_limit = need as libc::rlim_t;
-        if rlim.rlim_cur < want_limit && rlim.rlim_max > rlim.rlim_cur {
-            let raised = want_limit.min(rlim.rlim_max);
-            let try_rlim = libc::rlimit { rlim_cur: raised, rlim_max: rlim.rlim_max };
-            // Sound: `try_rlim` is a valid stack `libc::rlimit` pointer.
-            if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &try_rlim) } == 0 {
-                rlim.rlim_cur = raised;
-            }
-        }
-        usize::try_from(rlim.rlim_cur).unwrap_or(usize::MAX)
-    } else {
+    let Some(cap) = raise_nofile_limit(need) else {
         return 1;
     };
-    #[cfg(target_os = "linux")]
-    let fd_dir = "/proc/self/fd";
-    #[cfg(target_os = "macos")]
-    let fd_dir = "/dev/fd";
-    let open_fds = (|| -> Option<usize> {
-        let entries = std::fs::read_dir(fd_dir).ok()?;
-        let mut below = 0usize;
-        for entry in entries {
-            let entry = entry.ok()?;
-            if let Some(fd) = entry.file_name().to_str().and_then(|s| s.parse::<usize>().ok())
-                && fd < cap
-            {
-                below += 1;
-            }
-        }
-        // `read_dir` itself opened one FD below `cap` to enumerate the directory.
-        Some(below.saturating_sub(1))
-    })();
-    let Some(open_fds) = open_fds else {
+    let Some(open_fds) = count_open_fds_below(cap) else {
         return 1;
     };
     let usable = cap.saturating_sub(open_fds.saturating_add(reserve_fds));
@@ -728,20 +741,13 @@ fn open_linux_nonblocking_guarded(path: &Path, forbid: StreamId) -> crate::err::
 /// race onto the checkfile's FIFO cannot block waiting for a writer, then
 /// re-verifies `fstat(fd)` after open.
 pub(crate) fn open_checked(path: &Path, forbidden: Option<StreamId>) -> crate::err::Result<(File, FdMeta)> {
-    #[cfg(target_os = "linux")]
-    if let Some(forbid) = forbidden {
-        if path_matches_stream(path, forbid) {
-            crate::bail!("this checkfile is a stream, and cannot also be a file to check");
+    open_checked_with(path, forbidden, |p| {
+        #[cfg(target_os = "linux")]
+        if let Some(forbid) = forbidden {
+            return open_linux_nonblocking_guarded(p, forbid);
         }
-        let file = open_linux_nonblocking_guarded(path, forbid)?;
-        let meta = fstat_fd(file.as_raw_fd())?;
-        if meta.kind == FileKind::Stream && meta.id == forbid {
-            crate::bail!("this checkfile is a stream, and cannot also be a file to check");
-        }
-        ensure_byte_stream_fd(file.as_raw_fd(), meta.mode_type)?;
-        return Ok((file, meta));
-    }
-    open_checked_with(path, forbidden, |p| open_with_ring_eviction(|| File::open(p)))
+        Ok(open_with_ring_eviction(|| File::open(p))?)
+    })
 }
 
 /// Inner implementation of [`open_checked`] parameterized on the open call so
@@ -750,7 +756,11 @@ pub(crate) fn open_checked(path: &Path, forbidden: Option<StreamId>) -> crate::e
 /// Also validates the opened descriptor with [`ensure_byte_stream_fd`] so
 /// record-oriented sockets (e.g. non-stdin Darwin `/dev/fd/<N>` `SOCK_DGRAM`)
 /// are refused uniformly across digest, XOF, and `--outboard` modes.
-pub(crate) fn open_checked_with(path: &Path, forbidden: Option<StreamId>, open: impl FnOnce(&Path) -> io::Result<File>) -> crate::err::Result<(File, FdMeta)> {
+pub(crate) fn open_checked_with(
+    path: &Path,
+    forbidden: Option<StreamId>,
+    open: impl FnOnce(&Path) -> crate::err::Result<File>,
+) -> crate::err::Result<(File, FdMeta)> {
     if let Some(forbid) = forbidden
         && path_matches_stream(path, forbid)
     {
