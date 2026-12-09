@@ -2323,3 +2323,58 @@ fn test_low_nofile_budget_across_all_multifile_modes() {
         assert!(out.status.success(), "{label}: failed under RLIMIT_NOFILE=16: stderr={stderr:?}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn test_stdin_symlink_alias_outside_dev_proc_rejected_keyed_and_serialized() {
+    use std::io::Write;
+    use std::os::unix::fs::symlink;
+
+    blake3::initialize();
+    let dir = tempfile::tempdir().unwrap();
+    let alias = dir.path().join("alias_to_stdin");
+    #[cfg(target_os = "linux")]
+    symlink("/proc/self/fd/0", &alias).unwrap();
+    #[cfg(not(target_os = "linux"))]
+    symlink("/dev/stdin", &alias).unwrap();
+
+    // 1. `--keyed` must reject a symlink to stdin even outside `/dev` and `/proc`
+    //    (both single-operand and multi-operand paths).
+    let key = [0x5Au8; 32];
+    let other = dir.path().join("other.txt");
+    fs::write(&other, b"hello").unwrap();
+    for args in [vec!["--keyed", alias.to_str().unwrap()], vec!["--keyed", alias.to_str().unwrap(), other.to_str().unwrap()]] {
+        let mut keyed = std::process::Command::new(b3sum_exe())
+            .args(&args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        keyed.stdin.as_mut().unwrap().write_all(&key).unwrap();
+        let out = keyed.wait_with_output().unwrap();
+        assert!(!out.status.success(), "--keyed must reject stdin symlink alias outside /dev and /proc ({args:?})");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("keyed"), "expected keyed stdin error for {args:?}, got: {stderr:?}");
+    }
+
+    // 2. Piped `b3sum - alias` must serialize reads (first gets full payload, second gets EOF).
+    let payload = b"serialized-stdin-payload";
+    let mut piped = std::process::Command::new(b3sum_exe())
+        .args(["-", alias.to_str().unwrap()])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    piped.stdin.as_mut().unwrap().write_all(payload).unwrap();
+    let out = piped.wait_with_output().unwrap();
+    assert!(out.status.success(), "piped stdin+alias failed: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "expected 2 hash lines, got: {stdout:?}");
+    let want_payload = blake3::convenience::hash(payload).to_hex().to_string();
+    let want_empty = blake3::convenience::hash(b"").to_hex().to_string();
+    assert!(lines[0].starts_with(&want_payload), "first line should hash full payload: {lines:?}");
+    assert!(lines[1].starts_with(&want_empty), "second line should see EOF after serialized read: {lines:?}");
+}

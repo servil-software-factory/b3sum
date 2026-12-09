@@ -390,6 +390,15 @@ impl StdinContext {
         self.stdin.filter(|m| m.kind == FileKind::Stream).map(|m| m.id)
     }
 
+    /// Whether `path` could resolve to standard input via `/dev` or `/proc`,
+    /// or via an arbitrary symlink when `check_any_symlink` is enabled.
+    fn should_stat_for_stdin_alias(&self, path: &Path, check_any_symlink: bool) -> bool {
+        if self.might_be_dev_or_proc(path) {
+            return true;
+        }
+        check_any_symlink && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+    }
+
     /// Fast lexical nomination: whether walking `path` from `cwd` either lands
     /// under `/dev` or `/proc` or crosses a `..` from inside a subdirectory of
     /// `/dev` or `/proc` (such as `/dev/fd/../../self/fd/0`, where `/dev/fd`
@@ -431,12 +440,13 @@ impl StdinContext {
 
     /// Whether `path` names standard input regardless of whether stdin is a
     /// consumable stream or a regular file (used by `--keyed` so `b3sum --keyed
-    /// /dev/stdin < keyfile` rejects stdin just like `b3sum --keyed - < keyfile`).
+    /// /dev/stdin < keyfile` and symlink aliases like `alias -> /proc/self/fd/0`
+    /// reject stdin just like `b3sum --keyed - < keyfile`).
     pub(crate) fn is_stdin_alias_any_kind(&self, path: &Path) -> bool {
         if crate::is_stdin(path) {
             return true;
         }
-        if self.might_be_dev_or_proc(path)
+        if self.should_stat_for_stdin_alias(path, true)
             && let Some(stdin) = self.stdin
         {
             if path_matches_fd_meta(path, stdin) {
@@ -453,11 +463,15 @@ impl StdinContext {
     /// Classify `path` consistently across hashing operands, `--outboard`,
     /// XOF mode, and `--check` entries. Every alias decision is verified by
     /// the OS against the original operand (never by lexical text alone).
+    /// When stdin is a non-TTY consumable stream (pipe/FIFO/socket), arbitrary
+    /// symlinks outside `/dev` and `/proc` (e.g. `alias -> /proc/self/fd/0`)
+    /// are also checked so duplicate-stdin serialization cannot be bypassed.
     pub(crate) fn classify(&self, path: &Path) -> InputRole {
         if crate::is_stdin(path) {
             return InputRole::StdinDash;
         }
-        if self.might_be_dev_or_proc(path) {
+        let non_tty_stream = self.stdin.is_some_and(|m| m.kind == FileKind::Stream && m.mode_type != libc::S_IFCHR);
+        if self.should_stat_for_stdin_alias(path, non_tty_stream) {
             if let Some(stdin) = self.stdin
                 && stdin.kind == FileKind::Stream
                 && (path_matches_fd_meta(path, stdin) || {
@@ -483,9 +497,9 @@ impl StdinContext {
 }
 
 /// Verify via OS resolution that `path` resolves to a Darwin `fd(4)` entry
-/// (`/dev/fd/<N>` or a symlink in `/dev` targeting `fd/<N>`, for any open
-/// descriptor `N`), preserving trailing-slash errors, directory-symlink `..`
-/// semantics, and OS lookup errors, and return `N`.
+/// (`/dev/fd/<N>` or any symlink chain targeting `/dev/fd/<N>`, including
+/// `/dev/stdin` and symlinks outside `/dev`), preserving trailing-slash errors,
+/// directory-symlink `..` semantics, and OS lookup errors, and return `N`.
 #[cfg(target_os = "macos")]
 fn darwin_dev_fd_number(path: &Path) -> Option<i32> {
     use std::os::unix::ffi::OsStrExt;
@@ -502,27 +516,23 @@ fn darwin_dev_fd_number(path: &Path) -> Option<i32> {
     // Verify the OS itself can stat `path` (preserving ENOTDIR/ENOENT for
     // invalid traversals like `/dev/fd/0/../../stdin`).
     let _ = std::fs::metadata(path).ok()?;
-    // Resolve the parent directory via the OS kernel (`canonicalize`) so
-    // symlinks and `..` follow kernel rules rather than lexical cancellation.
-    let file_name = path.file_name()?;
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    let real_parent = std::fs::canonicalize(parent).ok()?;
-    if real_parent == Path::new("/dev/fd") {
-        return parse_fd_number(file_name);
-    }
-    if real_parent == Path::new("/dev") {
-        let entry = real_parent.join(file_name);
-        if let Ok(target) = std::fs::read_link(&entry) {
-            let rel = target.strip_prefix("/dev/fd").or_else(|_| target.strip_prefix("fd"));
-            if let Ok(rest) = rel
-                && let Some(fd_name) = rest.file_name()
-                && rest.components().count() == 1
-            {
-                return parse_fd_number(fd_name);
+    let mut cur = path.to_path_buf();
+    for _ in 0..40 {
+        let file_name = cur.file_name()?.to_os_string();
+        let parent = match cur.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let real_parent = std::fs::canonicalize(parent).ok()?;
+        if real_parent == Path::new("/dev/fd") {
+            return parse_fd_number(&file_name);
+        }
+        let entry = real_parent.join(&file_name);
+        match std::fs::read_link(&entry) {
+            Ok(target) => {
+                cur = if target.is_absolute() { target } else { real_parent.join(target) };
             }
+            Err(_) => return None,
         }
     }
     None
