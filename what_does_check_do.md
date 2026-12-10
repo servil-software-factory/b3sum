@@ -1,6 +1,6 @@
 # How does `b3sum --check` behave exactly?<br>or: Are filepaths...text?
 
-*(Adapted from upstream [BLAKE3's `what_does_check_do.md`](https://github.com/BLAKE3-team/BLAKE3/blob/master/b3sum/what_does_check_do.md); note that this standalone `b3sums` CLI natively supports Linux and macOS only, while preserving checkfile format interoperability with upstream `b3sum`.)*
+*(Adapted from upstream [BLAKE3's `what_does_check_do.md`](https://github.com/BLAKE3-team/BLAKE3/blob/master/b3sum/what_does_check_do.md); note that this standalone `b3sums` CLI natively supports Linux and macOS only, and hardens checkfile output/parsing by escaping and rejecting raw terminal control and bidirectional override characters.)*
 
 Most of the time, `b3sum --check` is a drop-in replacement for `md5sum --check`
 and other Coreutils hashing tools. It consumes a checkfile (the output of a
@@ -99,10 +99,19 @@ the line. This indicates that the filepath contains escape sequences that
 `b3sum --check` will need to unescape. Then, `b3sum` replaces the newline
 character in the filepath with the two-character escape sequence `\n`.
 Similarly, if the filepath contained carriage returns or backslashes, `b3sum`
-would escape those as `\r` and `\\` in the output. So far, all of this behavior
-is still identical to `md5sum`. (Note: Coreutils [introduced `\r`
-escaping](https://github.com/coreutils/coreutils/commit/ed1c58427d574fb4ff0cb8f915eb0d554000ceeb)
-in v9.0, September 2021.)
+would escape those as `\r` and `\\` in the output. Beyond GNU `md5sum` and
+upstream `b3sum` (which only escape `\`, `\n`, and `\r`), this `b3sum` errs on
+the side of terminal safety: it also escapes ASCII C0 controls (`0x00..=0x1f`,
+with `\t` for tab and `\xHH` for other controls such as ESC `\x1b` and BEL
+`\x07`), DEL (`\x7f`), Unicode C1 controls (`U+0080..=U+009F` as `\u{HHHH}`),
+and Unicode bidirectional override/isolate characters (`U+061C`,
+`U+200E..=U+200F`, `U+202A..=U+202E`, `U+2066..=U+2069` as `\u{HHHH}`) on
+stdout, `--check` status lines, and stderr diagnostics. `b3sum --check`
+round-trips `\t`, `\xHH` (`0x01..=0x7f`), and `\u{HHHH}` losslessly, and
+intentionally rejects raw (unescaped) control or bidirectional characters in
+checkfile lines fail-closed so a hostile manifest cannot inject terminal escape
+sequences or spoof `: OK` output. (Ordinary printable UTF-8 filenames stay
+unescaped and interoperate byte-for-byte with GNU/upstream checkfiles.)
 
 ## Invalid Unicode
 

@@ -2167,6 +2167,58 @@ fn test_missing_filename_controls_escaped_in_stderr() {
     assert!(stderr.contains("\\x1b"), "ESC must be escaped: {stderr:?}");
 }
 
+/// Filenames with ASCII control bytes (ESC, BEL, TAB) or Unicode bidi overrides
+/// must be escaped in stdout checkfile output, round-trip losslessly through
+/// `--check`, and hostile unescaped checkfile lines carrying raw terminal
+/// hazards must be rejected without echoing raw escape bytes.
+#[test]
+fn test_stdout_escapes_terminal_hazards_and_roundtrips_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let hostile = dir.path().join("ok\x1b[31m\x07\t\u{202e}txt");
+    fs::write(&hostile, b"hazard payload").unwrap();
+
+    // 1. Hashing the hostile file escapes all control/bidi bytes on stdout.
+    let hash_out = std::process::Command::new(b3sum_exe()).arg(&hostile).output().unwrap();
+    assert!(hash_out.status.success(), "hash failed: {:?}", String::from_utf8_lossy(&hash_out.stderr));
+    let stdout = String::from_utf8(hash_out.stdout.clone()).unwrap();
+    assert!(stdout.starts_with('\\'), "escaped line must start with backslash: {stdout:?}");
+    assert!(
+        !stdout.contains('\x1b') && !stdout.contains('\x07') && !stdout.contains('\t') && !stdout.contains('\u{202e}'),
+        "raw hazard leaked to stdout: {stdout:?}"
+    );
+    assert!(
+        stdout.contains("\\x1b") && stdout.contains("\\x07") && stdout.contains("\\t") && stdout.contains("\\u{202e}"),
+        "missing escape sequences: {stdout:?}"
+    );
+
+    // 2. Piping that escaped output back into `--check` succeeds with zero raw hazards.
+    let mut check_cmd = std::process::Command::new(b3sum_exe())
+        .args(["--check", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(check_cmd.stdin.as_mut().unwrap(), hash_out.stdout.as_slice()).unwrap();
+    drop(check_cmd.stdin.take());
+    let check_out = check_cmd.wait_with_output().unwrap();
+    let check_stdout = String::from_utf8_lossy(&check_out.stdout);
+    let check_stderr = String::from_utf8_lossy(&check_out.stderr);
+    assert!(check_out.status.success(), "--check roundtrip failed: stdout={check_stdout:?} stderr={check_stderr:?}");
+    assert!(check_stdout.contains(": OK\n"), "expected OK status: {check_stdout:?}");
+    assert!(!check_stdout.contains('\x1b') && !check_stdout.contains('\u{202e}'), "raw hazard leaked in --check output: {check_stdout:?}");
+
+    // 3. A hostile checkfile line containing raw ESC / CR spoofing must fail closed without echoing raw ESC.
+    let bad_manifest = dir.path().join("spoof.b3");
+    let fake_hash = "0".repeat(64);
+    fs::write(&bad_manifest, format!("{fake_hash}  bad\x1b[2K\rinnocent: OK\n")).unwrap();
+    let spoof_out = std::process::Command::new(b3sum_exe()).args(["--check", bad_manifest.to_str().unwrap()]).output().unwrap();
+    assert!(!spoof_out.status.success(), "raw-ESC checkfile line must fail closed");
+    let spoof_stdout = String::from_utf8_lossy(&spoof_out.stdout);
+    let spoof_stderr = String::from_utf8_lossy(&spoof_out.stderr);
+    assert!(!spoof_stdout.contains('\x1b') && !spoof_stderr.contains('\x1b'), "raw ESC leaked: stdout={spoof_stdout:?} stderr={spoof_stderr:?}");
+}
+
 /// Under a tight descriptor limit (`RLIMIT_NOFILE=5`), an idle cached io_uring
 /// left behind by a stdin checkfile batch must be evicted on `EMFILE` so a
 /// following named checkfile and its entry still succeed.

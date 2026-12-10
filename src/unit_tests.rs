@@ -14,12 +14,18 @@ fn test_parse_check_line() {
     assert_eq!(parsed.display_str(), "foo");
     assert_eq!(parsed.file_path, Path::new("foo"));
 
-    // regular whitespace
-    let parsed = crate::parse_check_line("fafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafa   \t\r\n\n\r \t\r\n\n\r").unwrap();
+    // escaped tab, carriage return, and newline round-trip safely
+    let parsed = crate::parse_check_line("\\fafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafa   \\t\\r\\n\\n\\r \\t\r\n").unwrap();
     assert_eq!(parsed.expected_hash, blake3::Hash::from([0xfa; 32]));
-    assert!(parsed.escaped_display.is_none());
-    assert_eq!(parsed.display_str(), " \t\r\n\n\r \t");
+    assert_eq!(parsed.escaped_display.as_deref(), Some("\\ \\t\\r\\n\\n\\r \\t"));
+    assert_eq!(parsed.display_str(), "\\ \\t\\r\\n\\n\\r \\t");
     assert_eq!(parsed.file_path, Path::new(" \t\r\n\n\r \t"));
+
+    // escaped ESC, BEL, C1 CSI, and Trojan Source bidi override round-trip safely
+    let parsed = crate::parse_check_line("\\4949494949494949494949494949494949494949494949494949494949494949  a\\x1b[31m\\x07\\u{009b}\\u{202e}b").unwrap();
+    assert_eq!(parsed.expected_hash, blake3::Hash::from([0x49; 32]));
+    assert_eq!(parsed.file_path, Path::new("a\x1b[31m\x07\u{009b}\u{202e}b"));
+    assert_eq!(parsed.display_str(), "\\a\\x1b[31m\\x07\\u{009b}\\u{202e}b");
 
     // path is one space
     let parsed = crate::parse_check_line("4242424242424242424242424242424242424242424242424242424242424242   ").unwrap();
@@ -112,6 +118,15 @@ fn test_parse_check_line() {
 
     // Unicode replacement char
     crate::parse_check_line("0000000000000000000000000000000000000000000000000000000000000000  fo�o").unwrap_err();
+    // raw control / C1 / bidi hazards must be rejected fail-closed in checkfile lines
+    for hostile in ["a\x1b[31mb", "a\x07b", "a\x08b", "a\tb", "a\rb", "a\x7fb", "a\u{009b}b", "a\u{202e}b"] {
+        crate::parse_check_line(&format!("0000000000000000000000000000000000000000000000000000000000000000  {hostile}")).unwrap_err();
+    }
+
+    // malformed or disallowed \xHH / \u{...} escapes
+    for bad_esc in ["\\x", "\\x1", "\\x80", "\\x00", "\\xzz", "\\u", "\\u{}", "\\u{d800}", "\\u{110000}", "\\u{0}", "\\u{fffd}"] {
+        crate::parse_check_line(&format!("\\0000000000000000000000000000000000000000000000000000000000000000  a{bad_esc}z")).unwrap_err();
+    }
 }
 
 #[test]
@@ -122,8 +137,18 @@ fn test_filepath_to_string() {
     assert!(matches!(output.filepath_string, std::borrow::Cow::Borrowed("foo")));
     assert!(!output.is_escaped);
 
+    // Printable non-ASCII UTF-8 stays unescaped and zero-allocation.
+    let output = crate::filepath_to_string(Path::new("否认"));
+    assert_eq!(output.filepath_string, "否认");
+    assert!(matches!(output.filepath_string, std::borrow::Cow::Borrowed("否认")));
+    assert!(!output.is_escaped);
+
     let output = crate::filepath_to_string(Path::new("f\\ \t\r\noo"));
-    assert_eq!(output.filepath_string, "f\\\\ \t\\r\\noo");
+    assert_eq!(output.filepath_string, "f\\\\ \\t\\r\\noo");
+    assert!(output.is_escaped);
+
+    let output = crate::filepath_to_string(Path::new("a\x1b[31m\x07\x7f\u{009b}\u{202e}b"));
+    assert_eq!(output.filepath_string, "a\\x1b[31m\\x07\\x7f\\u{009b}\\u{202e}b");
     assert!(output.is_escaped);
 }
 

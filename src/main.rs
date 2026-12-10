@@ -1224,21 +1224,53 @@ struct FilepathString<'a> {
     is_escaped: bool,
 }
 
-fn filepath_to_string(filepath: &Path) -> FilepathString<'_> {
-    let unicode_cow = filepath.to_string_lossy();
-    if !unicode_cow.as_bytes().iter().any(|&b| matches!(b, b'\\' | b'\n' | b'\r')) {
-        return FilepathString { filepath_string: unicode_cow, is_escaped: false };
+/// Returns true for characters that can inject terminal control sequences,
+/// forge lines, or spoof displayed text (Trojan Source): ASCII C0 controls
+/// (`U+0000..=U+001F`), DEL (`U+007F`), Unicode C1 controls (`U+0080..=U+009F`,
+/// including 8-bit CSI `U+009B`), and bidirectional formatting overrides/isolates.
+fn is_terminal_hazard(ch: char) -> bool {
+    let cp = u32::from(ch);
+    cp < 0x20 || cp == 0x7f || (0x80..=0x9f).contains(&cp) || matches!(cp, 0x061c | 0x200e | 0x200f | 0x202a..=0x202e | 0x2066..=0x2069)
+}
+
+/// Escape terminal hazards (and `\` when `escape_backslash` is true) so hostile
+/// filenames, checkfile entries, or OS diagnostics can never emit raw control
+/// sequences or bidirectional overrides to stdout or stderr. Zero-allocation on
+/// plain printable UTF-8 strings.
+fn escape_terminal_text(raw: &str, escape_backslash: bool) -> std::borrow::Cow<'_, str> {
+    let needs_escape =
+        raw.bytes().any(|b| b < 0x20 || b == 0x7f || (escape_backslash && b == b'\\')) || (!raw.is_ascii() && raw.chars().any(is_terminal_hazard));
+    if !needs_escape {
+        return std::borrow::Cow::Borrowed(raw);
     }
-    let mut escaped = String::with_capacity(unicode_cow.len() + 8);
-    for ch in unicode_cow.chars() {
+    let mut escaped = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
         match ch {
-            '\\' => escaped.push_str("\\\\"),
+            '\\' if escape_backslash => escaped.push_str("\\\\"),
             '\n' => escaped.push_str("\\n"),
             '\r' => escaped.push_str("\\r"),
-            _ => escaped.push(ch),
+            '\t' => escaped.push_str("\\t"),
+            c if is_terminal_hazard(c) => {
+                use core::fmt::Write as _;
+                let cp = u32::from(c);
+                if cp <= 0x7f {
+                    let _ = write!(escaped, "\\x{cp:02x}");
+                } else {
+                    let _ = write!(escaped, "\\u{{{cp:04x}}}");
+                }
+            }
+            c => escaped.push(c),
         }
     }
-    FilepathString { filepath_string: std::borrow::Cow::Owned(escaped), is_escaped: true }
+    std::borrow::Cow::Owned(escaped)
+}
+
+fn filepath_to_string(filepath: &Path) -> FilepathString<'_> {
+    let unicode_cow = filepath.to_string_lossy();
+    match escape_terminal_text(&unicode_cow, true) {
+        std::borrow::Cow::Borrowed(_) => FilepathString { filepath_string: unicode_cow, is_escaped: false },
+        std::borrow::Cow::Owned(escaped) => FilepathString { filepath_string: std::borrow::Cow::Owned(escaped), is_escaped: true },
+    }
 }
 
 fn hex_half_byte(b: u8) -> err::Result<u8> {
@@ -1264,13 +1296,51 @@ fn unescape(mut path: &str) -> err::Result<String> {
     while let Some(i) = path.find('\\') {
         ensure!(i < path.len() - 1, "Invalid backslash escape");
         unescaped.push_str(&path[..i]);
-        match path[i + 1..].chars().next().unwrap() {
-            'n' => unescaped.push('\n'),
-            'r' => unescaped.push('\r'),
-            '\\' => unescaped.push('\\'),
+        let rest = &path[i + 1..];
+        let mut chars = rest.chars();
+        match chars.next().unwrap() {
+            'n' => {
+                unescaped.push('\n');
+                path = &rest[1..];
+            }
+            'r' => {
+                unescaped.push('\r');
+                path = &rest[1..];
+            }
+            't' => {
+                unescaped.push('\t');
+                path = &rest[1..];
+            }
+            '\\' => {
+                unescaped.push('\\');
+                path = &rest[1..];
+            }
+            'x' => {
+                let bytes = rest.as_bytes();
+                ensure!(bytes.len() >= 3, "Invalid backslash escape");
+                let hi = hex_half_byte(bytes[1]).map_err(|_| format_err!("Invalid backslash escape"))?;
+                let lo = hex_half_byte(bytes[2]).map_err(|_| format_err!("Invalid backslash escape"))?;
+                let val = 16 * hi + lo;
+                ensure!(val <= 0x7f, "Invalid backslash escape");
+                unescaped.push(char::from(val));
+                path = &rest[3..];
+            }
+            'u' => {
+                let after_brace = rest.strip_prefix("u{").ok_or_else(|| format_err!("Invalid backslash escape"))?;
+                let end = after_brace.find('}').ok_or_else(|| format_err!("Invalid backslash escape"))?;
+                let hex = &after_brace[..end];
+                ensure!((1..=6).contains(&hex.len()), "Invalid backslash escape");
+                let mut cp: u32 = 0;
+                for &b in hex.as_bytes() {
+                    let nib = hex_half_byte(b).map_err(|_| format_err!("Invalid backslash escape"))?;
+                    cp = (cp << 4) | u32::from(nib);
+                }
+                let ch = char::from_u32(cp).ok_or_else(|| format_err!("Invalid backslash escape"))?;
+                unescaped.push(ch);
+                path = &after_brace[end + 1..];
+            }
             _ => bail!("Invalid backslash escape"),
         }
-        path = &path[i + 2..];
     }
     unescaped.push_str(path);
     unescaped.shrink_to_fit();
@@ -1318,6 +1388,9 @@ fn parse_check_line(line: &str) -> err::Result<ParsedCheckLine> {
         *byte = 16 * hex_half_byte(pair[0])? + hex_half_byte(pair[1])?;
     }
     let expected_hash: blake3::Hash = hash_bytes.into();
+
+    check_for_invalid_characters(file_str)?;
+    ensure!(!file_str.chars().any(is_terminal_hazard), "Control or bidirectional character in check line");
 
     let (file_path_string, escaped_display) =
         if stripped.is_some() { (unescape(file_str)?, Some("\\".to_string() + file_str)) } else { (file_str.to_string(), None) };
@@ -1517,28 +1590,14 @@ pub(crate) fn run_ordered_collector_inner<O: Send>(
 /// would wait with them.
 const OUTBOARD_WRITERS: usize = 2;
 
-/// Escape control characters (newlines, carriage returns, ESC, DEL, etc.) in
-/// stderr diagnostic paths so a hostile filename cannot forge additional log
-/// lines or inject terminal control sequences.
+/// Escape control and bidirectional characters in stderr diagnostic paths so a
+/// hostile filename cannot forge additional log lines or inject terminal
+/// control sequences.
 fn sanitize_diag_path(path: &Path) -> std::borrow::Cow<'_, str> {
-    let raw = path.to_string_lossy();
-    if !raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return raw;
+    match escape_terminal_text(&path.to_string_lossy(), false) {
+        std::borrow::Cow::Borrowed(_) => path.to_string_lossy(),
+        std::borrow::Cow::Owned(s) => std::borrow::Cow::Owned(s),
     }
-    let mut out = String::with_capacity(raw.len() + 8);
-    for ch in raw.chars() {
-        match ch {
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c == '\x7f' => {
-                use core::fmt::Write as _;
-                let _ = write!(out, "\\x{:02x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    std::borrow::Cow::Owned(out)
 }
 
 /// Record one operand failure, flush buffered stdout before writing the
@@ -1864,10 +1923,13 @@ fn hash_inputs(args: &Args, stdin_ctx: &StdinContext, out: &mut OutBuf) -> u64 {
 }
 
 fn emit_checked_result(display: &str, expected_hash: blake3::Hash, res: err::Result<blake3::Hash>, args: &Args, out: &mut OutBuf) -> err::Result<bool> {
+    let safe_display = escape_terminal_text(display, false);
     let found_hash = match res {
         Ok(h) => h,
         Err(e) => {
-            out.write_bytes(format!("{}: FAILED ({})\n", display, e).as_bytes())?;
+            let err_text = e.to_string();
+            let safe_err = escape_terminal_text(&err_text, false);
+            out.write_bytes(format!("{safe_display}: FAILED ({safe_err})\n").as_bytes())?;
             out.finish_line()?;
             return Ok(false);
         }
@@ -1875,13 +1937,13 @@ fn emit_checked_result(display: &str, expected_hash: blake3::Hash, res: err::Res
     // Constant-time comparison (`blake3::Hash::eq`).
     if expected_hash == found_hash {
         if !args.quiet() {
-            out.write_bytes(display.as_bytes())?;
+            out.write_bytes(safe_display.as_bytes())?;
             out.write_bytes(b": OK\n")?;
             out.finish_line()?;
         }
         Ok(true)
     } else {
-        out.write_bytes(display.as_bytes())?;
+        out.write_bytes(safe_display.as_bytes())?;
         out.write_bytes(b": FAILED\n")?;
         out.finish_line()?;
         Ok(false)

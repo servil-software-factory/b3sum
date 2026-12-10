@@ -181,6 +181,13 @@ CONTROLS = [
         "            RingStream::Fallback { disable_ring } => {\n                retire_cold_ring = disable_ring;\n                drop(file);\n                let ctx = crate::file_end::StdinContext::current();\n                sink.put(i, crate::hash_path_hash(args, &paths[i], &ctx, forbidden));\n            }",
         "linux_pipe::test::without_a_ring_the_file_opened_is_the_file_hashed",
     ),
+    (
+        "stdout and --check escape/reject terminal control and bidi hazards",
+        "src/main.rs",
+        "fn is_terminal_hazard(ch: char) -> bool {\n    let cp = u32::from(ch);\n    cp < 0x20 || cp == 0x7f || (0x80..=0x9f).contains(&cp) || matches!(cp, 0x061c | 0x200e | 0x200f | 0x202a..=0x202e | 0x2066..=0x2069)\n}",
+        "fn is_terminal_hazard(ch: char) -> bool {\n    matches!(ch, '\\n' | '\\r')\n}",
+        "test_stdout_escapes_terminal_hazards_and_roundtrips_check",
+    ),
 ]
 
 SUMMARY_RE = re.compile(r"^\s*Summary \[[^\]]+\]\s+(\d+)\s+tests?\s+run:\s+(\d+)\s+passed(?:,\s+(\d+)\s+failed)?", re.MULTILINE)
