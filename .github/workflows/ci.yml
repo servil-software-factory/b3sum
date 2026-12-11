@@ -85,7 +85,10 @@ jobs:
           python3 tools/b3sum_controls.py
       - name: Release artifact verification tests (Linux)
         if: runner.os == 'Linux'
-        run: python3 tools/test_release_artifacts.py
+        run: |
+          python3 tools/test_release_artifacts.py
+          python3 tools/readme_chart.py --self-test
+          python3 tools/readme_chart.py --check docs/images/b3sum-epyc-1000-files.json
 
   b3sum_release_build:
     name: b3sum release build (${{ matrix.runner }})

@@ -34,6 +34,12 @@ criteria = "agent-safe-to-deploy"
 version = "0.16.0+5df9c97022e6db0e6704569acae159002db9b052"
 notes = "First-party Servil Software Factory release v0.16.0+blake3-a03d783d115b53fa52af147087c1f6f6c2d550b4c01a868d2768868644a171d2: two-family cumulative RC delta audit plus pre-release hardening audit (0 blocking findings), release-check 13/13, long-proofs, byte-identical crates.io archives."
 
+[[audits.blake3-servil]]
+who = "John Servil <john@servil.dev>"
+criteria = "agent-safe-to-deploy"
+version = "0.18.0+249db98d58603a4dd4e2f33f02d417cdcc8dcf73"
+notes = "First-party Servil Software Factory release v0.18.0+blake3-ca68a7a6dd81807b273b04c8b5813251d57010176c2c9ad5c9a8a1d239786804: 585/585 Z3-proved packed/counter-tweak/Merkle-climb cases, 20/20 long-proofs, 13/13 release-check.py, 6-pass dual-family reasoning=high audit (0 defects); crates.io archive matches commit 87f277fb source byte-for-byte (omitting .cargo_vcs_info.json)."
+
 [[audits.blake3-servil-core]]
 who = "John Servil <john@servil.dev>"
 criteria = "agent-safe-to-deploy"
@@ -52,6 +58,12 @@ criteria = "agent-safe-to-deploy"
 version = "0.16.0+5df9c97022e6db0e6704569acae159002db9b052"
 notes = "First-party Servil Software Factory release v0.16.0+blake3-a03d783d115b53fa52af147087c1f6f6c2d550b4c01a868d2768868644a171d2: two-family cumulative RC delta audit plus pre-release hardening audit (0 blocking findings), release-check 13/13, long-proofs, zero third-party runtime deps, byte-identical crates.io archives."
 
+[[audits.blake3-servil-core]]
+who = "John Servil <john@servil.dev>"
+criteria = "agent-safe-to-deploy"
+version = "0.18.0+249db98d58603a4dd4e2f33f02d417cdcc8dcf73"
+notes = "First-party Servil Software Factory release v0.18.0+blake3-ca68a7a6dd81807b273b04c8b5813251d57010176c2c9ad5c9a8a1d239786804: 585/585 Z3-proved packed/counter-tweak/Merkle-climb cases, 20/20 long-proofs, 13/13 release-check.py, 6-pass dual-family reasoning=high audit (0 defects), zero third-party runtime deps; crates.io archive matches commit 87f277fb source byte-for-byte (omitting .cargo_vcs_info.json)."
+
 [[audits.blake3-servil-version]]
 who = "John Servil <john@servil.dev>"
 criteria = "agent-safe-to-deploy"
@@ -69,3 +81,9 @@ who = "John Servil <john@servil.dev>"
 criteria = "agent-safe-to-deploy"
 version = "0.16.0+5df9c97022e6db0e6704569acae159002db9b052"
 notes = "First-party Servil Software Factory release v0.16.0+blake3-a03d783d115b53fa52af147087c1f6f6c2d550b4c01a868d2768868644a171d2: build-version metadata crate, zero runtime deps, byte-identical crates.io archives."
+
+[[audits.blake3-servil-version]]
+who = "John Servil <john@servil.dev>"
+criteria = "agent-safe-to-deploy"
+version = "0.18.0+249db98d58603a4dd4e2f33f02d417cdcc8dcf73"
+notes = "First-party Servil Software Factory release v0.18.0+blake3-ca68a7a6dd81807b273b04c8b5813251d57010176c2c9ad5c9a8a1d239786804: build-version metadata crate, zero runtime deps, 13/13 release-check.py & 6-pass dual-family RC audit PASS."

@@ -15,7 +15,7 @@ name = "b3sum"
 path = "src/main.rs"
 
 [dependencies]
-blake3 = { version = "=0.16.0+5df9c97022e6db0e6704569acae159002db9b052", package = "blake3-servil" }
+blake3 = { version = "=0.18.0+249db98d58603a4dd4e2f33f02d417cdcc8dcf73", package = "blake3-servil" }
 # Unix syscalls: memory-mapped reads, direct I/O, io_uring, signals, fstat.
 libc = "0.2"
 
