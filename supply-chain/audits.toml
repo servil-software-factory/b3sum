@@ -40,6 +40,12 @@ criteria = "agent-safe-to-deploy"
 version = "0.18.0+249db98d58603a4dd4e2f33f02d417cdcc8dcf73"
 notes = "First-party Servil Software Factory release v0.18.0+blake3-ca68a7a6dd81807b273b04c8b5813251d57010176c2c9ad5c9a8a1d239786804: 585/585 Z3-proved packed/counter-tweak/Merkle-climb cases, 20/20 long-proofs, 13/13 release-check.py, 6-pass dual-family reasoning=high audit (0 defects); crates.io archive matches commit 87f277fb source byte-for-byte (omitting .cargo_vcs_info.json)."
 
+[[audits.blake3-servil]]
+who = "John Servil <john@servil.dev>"
+criteria = "agent-safe-to-deploy"
+version = "0.19.0+e312713f1377cb7fbcfaa8edfc3a3612133d3bf8"
+notes = "First-party Servil Software Factory release v0.19.0+blake3-5e110f0a6d40539a0f2cbf61001a8628ff8601ce5030e969994147917bf2fa70 (commit 5cc7add0): replaces yanked 0.18.0 with clean .cargo_vcs_info.json, API pruning, and Pipeline opening fix; 420 packed + full Z3/Lean proof set, 20/20 CI, 13/13 release-check.py, 5/5 native regression checks, byte-identical crates.io & GitHub Release rebuilds (run 48958817637), 24 scoped dual-family review packets (0 confirmed digest/packaging defects; historical control misses documented)."
+
 [[audits.blake3-servil-core]]
 who = "John Servil <john@servil.dev>"
 criteria = "agent-safe-to-deploy"
@@ -64,6 +70,12 @@ criteria = "agent-safe-to-deploy"
 version = "0.18.0+249db98d58603a4dd4e2f33f02d417cdcc8dcf73"
 notes = "First-party Servil Software Factory release v0.18.0+blake3-ca68a7a6dd81807b273b04c8b5813251d57010176c2c9ad5c9a8a1d239786804: 585/585 Z3-proved packed/counter-tweak/Merkle-climb cases, 20/20 long-proofs, 13/13 release-check.py, 6-pass dual-family reasoning=high audit (0 defects), zero third-party runtime deps; crates.io archive matches commit 87f277fb source byte-for-byte (omitting .cargo_vcs_info.json)."
 
+[[audits.blake3-servil-core]]
+who = "John Servil <john@servil.dev>"
+criteria = "agent-safe-to-deploy"
+version = "0.19.0+e312713f1377cb7fbcfaa8edfc3a3612133d3bf8"
+notes = "First-party Servil Software Factory release v0.19.0+blake3-5e110f0a6d40539a0f2cbf61001a8628ff8601ce5030e969994147917bf2fa70 (commit 5cc7add0): zero third-party runtime deps, 420 packed + full Z3/Lean proof set, 20/20 CI, 13/13 release-check.py, 5/5 native regression checks, byte-identical crates.io & GitHub Release rebuilds (run 48958817637), 24 scoped dual-family review packets (0 confirmed digest/packaging defects; historical control misses documented)."
+
 [[audits.blake3-servil-version]]
 who = "John Servil <john@servil.dev>"
 criteria = "agent-safe-to-deploy"
@@ -87,3 +99,9 @@ who = "John Servil <john@servil.dev>"
 criteria = "agent-safe-to-deploy"
 version = "0.18.0+249db98d58603a4dd4e2f33f02d417cdcc8dcf73"
 notes = "First-party Servil Software Factory release v0.18.0+blake3-ca68a7a6dd81807b273b04c8b5813251d57010176c2c9ad5c9a8a1d239786804: build-version metadata crate, zero runtime deps, 13/13 release-check.py & 6-pass dual-family RC audit PASS."
+
+[[audits.blake3-servil-version]]
+who = "John Servil <john@servil.dev>"
+criteria = "agent-safe-to-deploy"
+version = "0.19.0+e312713f1377cb7fbcfaa8edfc3a3612133d3bf8"
+notes = "First-party Servil Software Factory release v0.19.0+blake3-5e110f0a6d40539a0f2cbf61001a8628ff8601ce5030e969994147917bf2fa70 (commit 5cc7add0): build-version metadata crate, zero runtime deps, 13/13 release-check.py, byte-identical crates.io & GitHub Release rebuilds (run 48958817637), scoped dual-family stamp review PASS."
