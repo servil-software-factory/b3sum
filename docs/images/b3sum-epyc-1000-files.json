@@ -1,22 +1,29 @@
 {
+  "provenance": {
+    "b3sum_commit": "7cf9a39",
+    "blake3_servil_version": "0.19.0",
+    "machine": "AMD EPYC 9255",
+    "methodology": "tmpfs warm cache, median of 15 interleaved rounds",
+    "date": "2026-12-12"
+  },
   "b3sums (all cores)": {
-    "GBps": 69.73,
-    "median_s": 0.015
+    "GBps": 61.8,
+    "median_s": 0.017
   },
   "b3sums (1 thread)": {
-    "GBps": 7.07,
-    "median_s": 0.1483
+    "GBps": 6.4,
+    "median_s": 0.1636
   },
   "sha256sum": {
-    "GBps": 1.94,
-    "median_s": 0.5401
+    "GBps": 1.9,
+    "median_s": 0.5521
   },
   "sha1sum": {
-    "GBps": 2.03,
-    "median_s": 0.5164
+    "GBps": 1.99,
+    "median_s": 0.5273
   },
   "md5sum": {
     "GBps": 0.71,
-    "median_s": 1.4685
+    "median_s": 1.4778
   }
 }
