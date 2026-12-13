@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "b3sums"
-version = "0.16.0+dev"
+version = "0.17.0+d1d81c1a93773adb24d3785bdcde353be9928d0a"
 dependencies = [
  "blake3-servil",
  "libc",
