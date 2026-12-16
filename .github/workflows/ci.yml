@@ -186,5 +186,6 @@ jobs:
       - name: Check the suite, prove both profiles, replay both ways and reject planted Rust faults
         run: |
           python3 tools/verify/test_verify.py
-          python3 tools/verify/run.py --jobs 3 --controls
+          python3 tools/verify/run.py --jobs 3 --controls --compact --out-dir "$RUNNER_TEMP/b3sum-check"
+          python3 tools/smoke_user_env.py "$RUNNER_TEMP/b3sum-check/b3sum"
 

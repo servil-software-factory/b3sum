@@ -10,6 +10,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from run import file_sha256
+
 SIZES = ((0, 0), (0, 32), (1, 1), (63, 31), (64, 32), (65, 17), (1023, 32), (1024, 23), (1025, 32), (2049, 32))
 # Official unkeyed empty-input digest, independent of the two computations.
 EMPTY = bytes.fromhex('af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262')
@@ -46,7 +48,7 @@ def compare(binary: Path, text: str, work: Path, env: dict) -> int:
     return count
 
 
-def verify(run, host: str, prof: str, root: Path, w: Path, leanbin: Path, env: dict) -> dict:
+def verify(run, host: str, target: str, prof: str, root: Path, w: Path, leanbin: Path, env: dict) -> dict:
     script = root / 'tools/verify/fixtures/Compare.lean'
     rows = run([leanbin / 'lean', '-DwarningAsError=true', '--run', script], cwd=w,
                env=env, out=w / 'examples.log', timeout=120)
@@ -58,5 +60,9 @@ def verify(run, host: str, prof: str, root: Path, w: Path, leanbin: Path, env: d
             cmd.append('--release')
         run(cmd, cwd=root, env=dict(env, CARGO_TARGET_DIR=cargo), out=w / 'cli-build.log', timeout=240)
         binary = Path(cargo) / host / ('debug' if prof == 'dev' else 'release') / 'b3sum'
+        digest = file_sha256(binary)
         count = compare(binary, rows, w, env)
-    return {'host': host, 'rows': count, 'sha256': sha256(rows.encode()).hexdigest()}
+        if prof == 'release' and host == target:
+            binary.rename(w / 'tested-cli')
+    return {'cli_sha256': digest,
+            'examples': {'host': host, 'rows': count, 'sha256': sha256(rows.encode()).hexdigest()}}

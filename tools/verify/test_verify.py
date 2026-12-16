@@ -592,6 +592,23 @@ class TestB3sumVerify(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {
             'AEB': '/tools/backends/lean', 'LEANBIN': '/bin', 'CARGO_HOME': '/cargo',
         }), patch.object(run.subprocess, 'run') as spawn, patch('builtins.print'):
+            payload = b'tested release'
+            def stage(cmd, **kwargs):
+                if str(VER / 'check.py') in cmd:
+                    base = Path(cmd[cmd.index(str(VER / 'check.py')) + 1])
+                    (base / 'release').mkdir(parents=True)
+                    target = cmd[cmd.index('--target') + 1] if '--target' in cmd else 'host'
+                    release = {'examples': {'host': 'host'}, 'cli_sha256': sha256(payload).hexdigest()}
+                    (base / 'summary.json').write_text(json.dumps({'target': target, 'profiles': {'release': release}}))
+                    (base / 'release' / 'tested-cli').write_bytes(payload)
+                else:
+                    base = Path(cmd[cmd.index('--baseline') + 1])
+                    self.assertFalse((base.parent / 'b3sum').exists())
+                    if base.parent.name == 'drift':
+                        (base / 'release' / 'tested-cli').write_bytes(b'other build')
+                    if base.parent.name == 'fail':
+                        raise subprocess.CalledProcessError(1, cmd)
+            spawn.side_effect = stage
             folder = Path(temp).resolve() / 'evidence'
             run.main(['--use-env-tools', '--jobs', '1', '--controls', '--target', 'fixture', '--out-dir', str(folder)])
             positive, negative = spawn.call_args_list
@@ -606,6 +623,13 @@ class TestB3sumVerify(unittest.TestCase):
             self.assertNotIn('--discard', cmd)
             run.main(['--use-env-tools', '--controls', '--out-dir', str(folder.parent / 'compact'), '--compact'])
             self.assertIn('--discard', spawn.call_args_list[-1].args[0])
+            self.assertFalse((folder / 'b3sum').exists(), 'cross-target run')
+            self.assertEqual((folder.parent / 'compact' / 'b3sum').read_bytes(), payload)
+            for name, error in [('drift', RuntimeError), ('fail', subprocess.CalledProcessError)]:
+                output = folder.parent / name
+                with self.assertRaises(error):
+                    run.main(['--use-env-tools', '--controls', '--out-dir', str(output)])
+                self.assertFalse((output / 'b3sum').exists())
 
     def test_compact_requires_controls_and_a_fresh_destination(self):
         for args in ([], ['--controls'], ['--out-dir', 'unused']):

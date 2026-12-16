@@ -138,6 +138,22 @@ python3 tools/verify/run.py --jobs 3 --controls   # include the target's Rust fa
 python3 tools/verify/test_verify.py               # fast completeness and pinning tests
 ```
 
+To run the exact release executable compared with Lean, choose a new
+output directory outside the checkout, leave the sources unchanged and run:
+
+```sh
+python3 tools/verify/run.py --controls --compact --out-dir ../b3sum-check &&
+  ../b3sum-check/b3sum --no-names README.md
+```
+
+After all requested checks pass on the host target, the runner rechecks
+that executable's SHA-256 and moves it into place without rebuilding.
+`check/summary.json` records `profiles.release.cli_sha256` beside the
+source and proof digests. Cross-target runs leave out this executable.
+The proofs cover selected source paths under the contracts below. The
+comparisons test that particular build; they do not verify the compiler,
+the executable or every CLI path.
+
 The default is the host target: **130 claims and 64 planted Rust faults**
 for macOS, **138 claims and 68 planted Rust faults** for Linux (CI includes
 all Linux claims). For cross-checks with a provisioned Rust std target, use

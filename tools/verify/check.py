@@ -997,7 +997,7 @@ def verify_profile(prof: str, target: str, out_dir: Path, src_root: Path, env: d
         digest = sha256(ndjson.read_bytes()).hexdigest()
         replay_info = certificate.replay(ndjson, digest, claims, defs_for(target))
         rec['certificate'] = replay_info
-        rec['examples'] = examples.verify(run, default_target(), prof, src_root, w, leanbin, l_env)
+        rec.update(examples.verify(run, default_target(), target, prof, src_root, w, leanbin, l_env))
         print(f'[b3sum-verify] {prof}: {rec["examples"]["rows"]} actual CLI comparisons '
               f'on host {rec["examples"]["host"]}', flush=True)
     return rec

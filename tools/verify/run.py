@@ -380,6 +380,14 @@ def main(argv: list[str] | None = None) -> int:
             if args.target:
                 ccmd += ['--target', args.target]
             subprocess.run(ccmd, cwd=ROOT, env=env, check=True)
+        if not own_tmp:
+            summary = json.loads((out_dir / 'check/summary.json').read_bytes())
+            release = summary['profiles']['release']
+            if summary['target'] == release['examples']['host']:
+                staged = out_dir / 'check/release/tested-cli'
+                verify_sha256(staged, release['cli_sha256'])
+                cli = staged.rename(out_dir / 'b3sum')
+                print(f'[b3sum-verify] tested host CLI: {cli} (SHA-256 {release["cli_sha256"]})')
         print(f'[b3sum-verify] ALL DONE in {time.monotonic() - t0:.1f}s')
         return 0
     finally:
