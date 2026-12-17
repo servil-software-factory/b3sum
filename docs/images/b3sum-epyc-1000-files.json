@@ -1,5 +1,6 @@
 {
   "provenance": {
+    "b3sum_version": "0.17.0",
     "b3sum_commit": "ec6c57d",
     "blake3_servil_version": "0.20.0",
     "machine": "AMD EPYC 9255",

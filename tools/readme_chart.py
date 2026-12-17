@@ -26,7 +26,7 @@ ROWS = (
     ("sha1sum", "#7d9bbd"),
     ("md5sum", "#b6c5d6"),
 )
-REQUIRED_PROVENANCE = ("b3sum_commit", "blake3_servil_version", "machine", "methodology", "date")
+REQUIRED_PROVENANCE = ("b3sum_version", "b3sum_commit", "blake3_servil_version", "machine", "methodology", "date")
 SEMVER_RE = re.compile(r"(\d+\.\d+\.\d+)")
 
 
@@ -64,12 +64,24 @@ def render_svg(data: dict) -> str:
         out.append(f'<text x="{x_pos(tick):.1f}" y="{y + 6}" font-size="10" fill="#6b7280" text-anchor="middle">{tick:g}</text>')
 
     footer = (
-        f"b3sum {prov['b3sum_commit']} (blake3-servil {prov['blake3_servil_version']}), "
+        f"b3sum {prov['b3sum_version']} ({prov['b3sum_commit']}, blake3-servil {prov['blake3_servil_version']}), "
         f"{prov['machine']}, {prov['methodology']}, {prov['date']}."
     )
     out.append(f'<text x="20" y="318" font-size="10.5" fill="#6b7280">{html.escape(footer)}</text>')
     out.append("</svg>")
     return "\n".join(out) + "\n"
+
+
+def cargo_package_xyz(cargo_toml: Path) -> str:
+    doc = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
+    pkg = doc.get("package") or {}
+    raw = pkg.get("version")
+    if not isinstance(raw, str):
+        raise ValueError(f"{cargo_toml}: missing [package].version")
+    m = SEMVER_RE.search(raw)
+    if not m:
+        raise ValueError(f"{cargo_toml}: could not parse semver from version={raw!r}")
+    return m.group(1)
 
 
 def cargo_blake3_xyz(cargo_toml: Path) -> str:
@@ -96,6 +108,10 @@ def check_sync(json_path: Path, svg_path: Path, cargo_toml: Path | None = None) 
         if actual != expected:
             problems.append(f"{svg_path} drifted from {json_path}; run `python3 tools/readme_chart.py {json_path}`")
     if cargo_toml is not None and cargo_toml.is_file():
+        want_pkg = cargo_package_xyz(cargo_toml)
+        got_pkg = data["provenance"]["b3sum_version"]
+        if got_pkg != want_pkg:
+            problems.append(f"{json_path} provenance b3sum_version={got_pkg!r} != Cargo.toml {want_pkg!r}")
         want_xyz = cargo_blake3_xyz(cargo_toml)
         got_xyz = data["provenance"]["blake3_servil_version"]
         if got_xyz != want_xyz:
@@ -108,6 +124,7 @@ def run_self_test() -> int:
         root = Path(td)
         sample = {
             "provenance": {
+                "b3sum_version": "0.17.0",
                 "b3sum_commit": "abc1234",
                 "blake3_servil_version": "0.18.0",
                 "machine": "AMD EPYC 9255",
@@ -125,7 +142,10 @@ def run_self_test() -> int:
         cp = root / "Cargo.toml"
         jp.write_text(json.dumps(sample, indent=2) + "\n", encoding="utf-8")
         sp.write_text(render_svg(sample), encoding="utf-8")
-        cp.write_text('[dependencies]\nblake3 = { version = "=0.18.0", package = "blake3-servil" }\n', encoding="utf-8")
+        cp.write_text(
+            '[package]\nversion = "0.17.0+dev"\n[dependencies]\nblake3 = { version = "=0.18.0", package = "blake3-servil" }\n',
+            encoding="utf-8",
+        )
         assert not check_sync(jp, sp, cp)
 
         # Planted fault 1: SVG drift
@@ -134,10 +154,20 @@ def run_self_test() -> int:
         sp.write_text(render_svg(sample), encoding="utf-8")
 
         # Planted fault 2: stale blake3-servil version vs Cargo.toml
-        cp.write_text('[dependencies]\nblake3 = { version = "=0.19.0", package = "blake3-servil" }\n', encoding="utf-8")
+        cp.write_text(
+            '[package]\nversion = "0.17.0+dev"\n[dependencies]\nblake3 = { version = "=0.19.0", package = "blake3-servil" }\n',
+            encoding="utf-8",
+        )
         assert check_sync(jp, sp, cp)
 
-        # Planted fault 3: missing provenance field
+        # Planted fault 3: stale b3sum own version vs Cargo.toml
+        cp.write_text(
+            '[package]\nversion = "0.18.0+dev"\n[dependencies]\nblake3 = { version = "=0.18.0", package = "blake3-servil" }\n',
+            encoding="utf-8",
+        )
+        assert check_sync(jp, sp, cp)
+
+        # Planted fault 4: missing provenance field
         bad = dict(sample)
         bad["provenance"] = {"b3sum_commit": "abc1234"}
         try:
@@ -146,7 +176,7 @@ def run_self_test() -> int:
         except ValueError:
             pass
 
-    print("readme_chart.py --self-test: PASS (3/3 planted faults rejected)")
+    print("readme_chart.py --self-test: PASS (4/4 planted faults rejected)")
     return 0
 
 
