@@ -178,7 +178,7 @@ jobs:
           done
 
   verify_lean:
-    name: Lean 4 verification (325 Linux claims, decoder + locked core + dual replay + 119 fault controls)
+    name: Lean 4 verification (362 Linux claims, decoder + locked core + startup + dual replay + 126 fault controls)
     runs-on: ubuntu-24.04
     # Decoder controls also re-extract the parser and its locked constructor.
     # The per-command translation, proof and checker limits are unchanged.

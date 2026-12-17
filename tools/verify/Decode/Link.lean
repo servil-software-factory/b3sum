@@ -115,4 +115,32 @@ theorem quiet (law : Line.Faithful buf unread) (ready : Line.Ready buf) (start :
   refine (Parse.quiet law ready start initial r sl other lower mode fits x choice a q o last rest).trans ?_
   exact and_congr_right fun _ => and_congr_right fun cap => and_congr_right fun _ =>
     and_congr_left fun _ => frameCode r cap
+
+/-- Cold initialization through the unescaped first-frame quiet check on a short
+    slice (0..=1,024 B per slice and raw context). Needs only `Single` and a
+    pool-width read. -/
+def ShortCompared (pid : I32) (before now : U8) (checks : Result (actual_api.Arch × Usize)) (seen : U16)
+    (d : Line.Reader R) (start next : R) (initial out : Line.Buffer)
+    (r : Entry) (sl : Std.Str) (other : B3sumRuntime) (mode : Locked.Mode) (x : Slice U8)
+    (a : b3sum_api.Args) (o last : Layout.Buf) : Prop :=
+  ShortPassed pid before now checks seen d start next initial out r sl other mode x a o last
+
+theorem short_quiet (law : Line.Faithful buf unread) (ready : Line.Ready buf) (start : R)
+    (initial : Line.Buffer) (r : Entry) (sl : Std.Str) (other : B3sumRuntime) (one : Serial.Single m)
+    (pid : I32) (before now : U8) (p : actual_api.Arch) (count : Usize)
+    (mode : Locked.Mode) (fits : Locked.ShortFits mode) (x : Slice U8) (le : x.val.length ≤ 1024)
+    (w : Usize) (width : pool_api.Replies.width = ok w)
+    (a : b3sum_api.Args) (q : a.command = .Check true) (o last : Layout.Buf) (rest : List U8) :
+    (∃ next out, ShortCompared pid before now (ok (p, count)) (Launch.slot now (actual_api.tag p))
+        buf start next initial out r sl other mode x a o last ∧ unread next = rest) ↔
+    let xs := Line.frame (unread start)
+    rest = Line.suffix (unread start) ∧ xs.length ≤ 1048576 ∧ xs ≠ [] ∧
+    (∃ line : String, line.toUTF8 = manifest_api.encoded xs ∧ Record line r) ∧
+    sl.val.map byte = raw (r.escaped_display.getD r.file_path) ∧
+    r.expected_hash.val.map byte = c2spDigest mode x.val ∧
+    (∃ z, other.escape_terminal_text sl false = ok z) ∧ last = o := by
+  refine (Parse.short_quiet law ready start initial r sl other one pid before now p count
+    mode fits x le w width a q o last rest).trans ?_
+  exact and_congr_right fun _ => and_congr_right fun cap => and_congr_right fun _ =>
+    and_congr_left fun _ => frameCode r cap
 end B3sumVerify.Escape

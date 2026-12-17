@@ -210,4 +210,50 @@ theorem quiet {buf : Line.Reader R} {unread : R → List U8}
     refine ⟨next,out,⟨_,?_,⟨raw,line,rfl,by rw [eq]; exact bytes,call⟩,?_,report.mpr hash⟩,suffix⟩
     · simp only [Line.standard,Line.limit,Std.bind_tc_eq,bind_ok]; exact read
     · exact (shown line r sl (by rw [size line _ bytes,← eq]; exact raw.property) call).mpr view
+
+/-- Cold initialization, bounded checkfile read, parse, short serial hash
+    (0..=1,024 B per slice and raw context) and quiet verdict. Needs only
+    `Single` and a pool-width read alongside the reader laws and display
+    escape reply; no `Serial.Lower`, `Ready`, `take`, prefetch or batch law. -/
+def ShortPassed (pid : I32) (before now : U8) (checks : Result (actual_api.Arch × Usize)) (seen : U16)
+    (buf : Line.Reader R) (start next : R) (initial out : Line.Buffer)
+    (r : Entry) (sl : Std.Str) (other : B3sumRuntime) (mode : Locked.Mode) (x : Slice U8)
+    (a : b3sum_api.Args) (o last : Layout.Buf) : Prop :=
+  ∃ value, Line.standard buf start initial = ok (.Ok value, out, next) ∧ readAs value r ∧
+    b3sum_api.check.ParsedCheckLine.display_str (application r) = ok sl ∧
+    Locked.shortCheckRun other pid before now checks seen mode x sl r.expected_hash a o = ok (.Ok true, last)
+
+theorem short_quiet {buf : Line.Reader R} {unread : R → List U8}
+    (law : Line.Faithful buf unread) (ready : Line.Ready buf) (start : R) (initial : Line.Buffer)
+    (r : Entry) (sl : Std.Str) (other : B3sumRuntime) (one : Serial.Single m)
+    (pid : I32) (before now : U8) (p : actual_api.Arch) (count : Usize)
+    (mode : Locked.Mode) (fits : Locked.ShortFits mode) (x : Slice U8) (le : x.val.length ≤ 1024)
+    (w : Usize) (width : pool_api.Replies.width = ok w)
+    (a : b3sum_api.Args) (q : a.command = .Check true) (o last : Layout.Buf) (rest : List U8) :
+    (∃ next out, ShortPassed pid before now (ok (p, count)) (Launch.slot now (actual_api.tag p))
+        buf start next initial out r sl other mode x a o last ∧ unread next = rest) ↔
+    let xs := Line.frame (unread start)
+    rest = Line.suffix (unread start) ∧ xs.length ≤ 1048576 ∧ xs ≠ [] ∧
+    (∃ line : String, line.toUTF8 = manifest_api.encoded xs ∧ Form line r) ∧
+    sl.val.map byte = (r.escaped_display.getD r.file_path).toUTF8.data.toList ∧
+    r.expected_hash.val.map byte = c2spDigest mode x.val ∧
+    (∃ z, other.escape_terminal_text sl false = ok z) ∧ last = o := by
+  have report := Locked.short_quiet other one pid before now p count mode fits x le w width sl r.expected_hash a q o last
+  have size (line : String) (xs : List U8) (eq : line.toUTF8 = manifest_api.encoded xs) :
+      line.toUTF8.size = xs.length := by rw [eq]; simp [manifest_api.encoded, ByteArray.size]
+  constructor
+  · rintro ⟨next, out, ⟨value, read, parse, view, accept⟩, rfl⟩
+    obtain ⟨suffix, entry⟩ := framed law start next initial out r read
+    obtain ⟨cap, ne, text⟩ := entry.mp parse
+    obtain ⟨raw, line, _, eq, call⟩ := parse
+    have room : line.toUTF8.size ≤ Usize.max := by rw [size line _ eq]; exact raw.property
+    exact ⟨suffix, cap, ne, text, (shown line r sl room call).mp view, report.mp accept⟩
+  · rintro ⟨rfl, cap, ne, ⟨line, bytes, form⟩, view, hash⟩
+    obtain ⟨raw, eq, valid⟩ := asText cap bytes
+    obtain ⟨out, next, read, suffix, _⟩ := Line.returns law ready start initial 1048576#usize
+    rw [(Line.accepted raw _ _).mpr ⟨cap, ne, valid, eq⟩] at read
+    have call := (grammar _ _).mpr form
+    refine ⟨next, out, ⟨_, ?_, ⟨raw, line, rfl, by rw [eq]; exact bytes, call⟩, ?_, report.mpr hash⟩, suffix⟩
+    · simp only [Line.standard, Line.limit, Std.bind_tc_eq, bind_ok]; exact read
+    · exact (shown line r sl (by rw [size line _ bytes, ← eq]; exact raw.property) call).mpr view
 end B3sumVerify.Parse

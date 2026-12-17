@@ -342,17 +342,18 @@ class TestB3sumVerify(unittest.TestCase):
                 (w / 'Api/Digest.lean').touch()
             dev = ('len - 1#u64\ncore.num.U64.BITS - 1#u32\ni3 - i4\n1#u64 <<< i5\ni6 * i7\n'
                    'degree * CHUNK_LEN\ni3 + ahead\ncounter + i6\nln + rn\n'
-                   'tree.TINY * CHUNK_LEN\ntree.SMALL * CHUNK_LEN\n')
+                   'tree.TINY * CHUNK_LEN\ntree.SMALL * CHUNK_LEN\ni + i1\n1#u64 <<< 32#i32\n')
             release = ('lift (Std.U64.wrapping_sub len 1#u64)\nlift (Std.U32.wrapping_sub core.num.U64.BITS 1#u32)\n'
                        'lift (Std.U32.wrapping_sub i3 i4)\nlift (Std.U64.wrapping_shl 1#u64 i5)\n'
                        'ok (Std.U64.wrapping_mul i6 i7)\nlift (Std.Usize.wrapping_mul degree CHUNK_LEN)\n'
                        'lift (Std.Usize.wrapping_add i3 ahead)\nlift (Std.U64.wrapping_add counter i6)\n'
                        'lift (Std.Usize.wrapping_add ln rn)\nlift (Std.Usize.wrapping_mul tree.TINY CHUNK_LEN)\n'
-                       'lift (Std.Usize.wrapping_mul tree.SMALL CHUNK_LEN)\n')
+                       'lift (Std.Usize.wrapping_mul tree.SMALL CHUNK_LEN)\nok (Std.U16.wrapping_add i i1)\n'
+                       'lift (Std.U64.wrapping_shl 1#u64 (IScalar.hcast .U32 32#i32))\n')
             arm, intel = 'aarch64-apple-darwin', 'x86_64-unknown-linux-gnu'
             (a / 'Api/Funs.lean').write_text(dev)
             (b / 'Api/Funs.lean').write_text(release)
-            self.assertEqual(locked.profile_delta(a, b, intel)['release_wraps'], 11)
+            self.assertEqual(locked.profile_delta(a, b, intel)['release_wraps'], 13)
             with self.assertRaises(AssertionError):
                 locked.profile_delta(a, b, arm)
             add = '    let i2 ← lift (Std.Usize.wrapping_add CHUNK_LEN 1#usize)'
@@ -366,17 +367,33 @@ class TestB3sumVerify(unittest.TestCase):
                     locked.profile_delta(a, b, arm)
 
     def test_numbered_namespace_binder_and_zip_warning(self):
-        text = ('namespace actual_api\nlet token ← platform.Sme2Turn.take p bit\n'
-                'let p ← platform.Sme2Turn.impl.platform token\nlet k ← domain.Domain.impl.key d\n'
-                'let f ← domain.Domain.impl.flags d\n')
-        bound = locked.bind(text, arm=False, pool=False)
+        detect = ('def platform.Platform.detect : Result platform.Platform := do\n'
+                  '  core.intrinsics.transmute platform.Platform code1\n\n')
+        take = ('def platform.Sme2Turn.take\n  (platform : platform.Platform) (sme2_sized : Bool) :\n'
+                '  Result platform.Sme2Turn := ok { platform }\n\n')
+        run_fn = ('def self_test.run : Result Std.Usize := do\n'
+                  '  let (platform, checked) ← self_test.run_checks\n  platform.Platform.record platform\n\n')
+        slow_dev = 'def self_test.ensure_slow : Result Unit := do\n  let i ← 1#u64 <<< 32#i32\n\n'
+        slow_rel = 'def self_test.ensure_slow : Result Unit := do\n  let i ← lift (Std.U64.wrapping_shl 1#u64 32#i32)\n\n'
+        text = ('namespace actual_api\n' + detect + take + run_fn + slow_dev
+                + 'let token ← platform.Sme2Turn.take p bit\n'
+                + 'let p ← platform.Sme2Turn.impl.platform token\nlet k ← domain.Domain.impl.key d\n'
+                + 'let f ← domain.Domain.impl.flags d\n')
+        bound = locked.bind(text, arm=False, pool=False, release=False)
         self.assertEqual(bound.count('← actual_api.'), 4)
         self.assertIn('actual_api.platform.Sme2Turn.take p bit', bound)
-        for raw in (text * 2, text.replace('impl.flags', 'flags').replace('domain.Domain.', 'other.'), bound):
+        self.assertIn('Result actual_api.platform.Sme2Turn', bound)
+        self.assertIn('actual_api.platform.Platform.record platform', bound)
+        rel_bound = locked.bind(text.replace(slow_dev, slow_rel), arm=False, pool=False, release=True)
+        self.assertIn('Std.U64.wrapping_shl 1#u64 (IScalar.hcast .U32 32#i32)', rel_bound)
+        for raw in (text * 2, text.replace('impl.flags', 'flags').replace('domain.Domain.', 'other.'), bound,
+                    text.replace('transmute platform.Platform', 'transmute Other')):
             with self.assertRaises(AssertionError):
-                locked.bind(raw, arm=False, pool=False)
+                locked.bind(raw, arm=False, pool=False, release=False)
         with self.assertRaises(AssertionError):
-            locked.bind(text, arm=True, pool=False)
+            locked.bind(text, arm=False, pool=False, release=True)
+        with self.assertRaises(AssertionError):
+            locked.bind(text, arm=True, pool=False, release=False)
         calls = ('core.iter.traits.iterator.Iterator.zip.trait_default\n'
                  'core.iter.adapters.zip.Zip.Insts.CoreIterTraitsIteratorIteratorPair.next\n') * 2
         warning = '[Warn ] ' + locked.ZIP
@@ -415,16 +432,16 @@ class TestB3sumVerify(unittest.TestCase):
         printed = re.findall(r'^#print axioms (\S+)$', text, flags=re.M)
         self.assertEqual(tuple(printed), check.CLAIMS)
         self.assertEqual(len(set(check.CLAIMS)), len(check.CLAIMS))
-        self.assertEqual(len(printed), 317)
-        self.assertEqual(len(decode.CLAIMS), 67)
-        self.assertEqual(len(decode.DEFINITIONS), 52)
-        self.assertEqual(len(parse_line.CLAIMS), 48)
-        self.assertEqual(len(parse_line.DEFINITIONS), 62)
+        self.assertEqual(len(printed), 354)
+        self.assertEqual(len(decode.CLAIMS), 69)
+        self.assertEqual(len(decode.DEFINITIONS), 53)
+        self.assertEqual(len(parse_line.CLAIMS), 49)
+        self.assertEqual(len(parse_line.DEFINITIONS), 63)
         self.assertEqual(len(manifest.CLAIMS), 26)
         self.assertEqual(len(manifest.DEFINITIONS), 35)
-        self.assertEqual(len(locked.CLAIMS), 46)
-        self.assertEqual(len(locked.DEFINITIONS), 50)
-        self.assertEqual(len(locked.CORE_ROOTS), 7)  # PartialEq selector includes three implementations
+        self.assertEqual(len(locked.CLAIMS), 80)
+        self.assertEqual(len(locked.DEFINITIONS), 69)
+        self.assertEqual(len(locked.CORE_ROOTS), 8)  # PartialEq selector includes three implementations
         self.assertEqual(locked.POOL_ROOTS, ('crate::use_pool_for',))
         self.assertTrue(set(certificate.EXECUTION) <= set(check.DEFINITIONS))
         self.assertIn('B3sumVerify.Locked.verdict', certificate.PATHS)
@@ -449,12 +466,12 @@ class TestB3sumVerify(unittest.TestCase):
             linux = arch + '-unknown-linux-gnu'
             mac = arch + '-apple-darwin'
             self.assertEqual(check.claims_for(mac), check.CLAIMS)
-            self.assertEqual(len(set(check.claims_for(linux))), 325)
+            self.assertEqual(len(set(check.claims_for(linux))), 362)
             self.assertIn('B3sumVerify.Packet.exact_reads', check.claims_for(mac))
             self.assertIn('B3sumVerify.Cache.eof', check.claims_for(linux))
             self.assertNotIn('B3sumVerify.Cache.eof', check.claims_for(mac))
-            self.assertEqual(len(set(check.defs_for(linux))), 294)
-            self.assertEqual(len(set(check.defs_for(mac))), 289)
+            self.assertEqual(len(set(check.defs_for(linux))), 315)
+            self.assertEqual(len(set(check.defs_for(mac))), 310)
             self.assertIn('b3sum_api.file_end.cached_then_plain_loop.body', check.defs_for(linux))
             self.assertIn('b3sum_api.fill_loop.body', check.defs_for(mac))
             self.assertIn('b3sum_api.file_end.finish_positioned_hash', check.defs_for(mac))
@@ -941,7 +958,7 @@ class TestB3sumVerify(unittest.TestCase):
         names = set()
         modules = set()
         profiles = set()
-        self.assertEqual(len(controls.cases_for('aarch64-apple-darwin')), 115)
+        self.assertEqual(len(controls.cases_for('aarch64-apple-darwin')), 123)
         self.assertEqual(len(controls.DECODE_CONTROLS), 11)
         self.assertEqual(len(controls.LINE_CONTROLS), 12)
         self.assertEqual(len(controls.PARSE_CONTROLS), 13)
@@ -965,11 +982,12 @@ class TestB3sumVerify(unittest.TestCase):
                                    'Packet', 'Capped', 'Promote', 'LinuxRead', 'LinuxEof',
                                    'Hex', 'Writes', 'Stdout', 'Layout', 'Printer', 'Schedule', 'Join',
                                    'Compare', 'Parent', 'Walk/Hash', 'Platform', 'Key', 'Modes',
+                                   'Publication', 'Initialize',
                                    'Manifest/Scan', 'Manifest/Step', 'Manifest/Record', 'Parse/Boundary',
                                    'Parse/Response', 'Parse/Construct', 'Parse/Step', 'Decode/Advance',
                                    'Decode/Lead', 'Decode/Short', 'Decode/Hex', 'Decode/Unicode'})
         self.assertEqual(profiles, {'dev', 'release'})
-        self.assertEqual(len(names), 119)
+        self.assertEqual(len(names), 126)
 
     def test_profile_drift_preserves_operands(self):
         dev = ('let i ← n + 1#usize\n' * 30 + 'let len1 ← len - i2\n'
@@ -1443,7 +1461,7 @@ class TestB3sumVerify(unittest.TestCase):
             cases = controls.serial_cases(target)
             goals = controls.serial_goals(target)
             self.assertEqual(set(goals), {c[0] for c in cases})
-            self.assertEqual(len(cases), 15)
+            self.assertEqual(len(cases), 23 if locked.arm(target) else 22)
             for name, (left, right) in goals.items():
                 with self.subTest(target=target, name=name):
                     line = 'Proof.lean:5:7: error: unsolved goals\n'
@@ -1613,6 +1631,24 @@ class TestB3sumVerify(unittest.TestCase):
             self.assertNotIn(bad, cleaned)
         self.assertEqual(cleaned['RUSTUP_TOOLCHAIN'], run.RUST_TOOLCHAIN)
         self.assertEqual(cleaned['HOME'], '/tmp/home')
+
+    def test_short_roots_forbid_lower_and_batch_contracts(self):
+        for root in ('B3sumVerify.Locked.short_digest', 'B3sumVerify.Escape.short_quiet',
+                     'B3sumVerify.Escape.short_transfer'):
+            self.assertIn(root, certificate.SHORT_ROOTS)
+            names = {1: root, 2: 'Serial.Single', 3: 'Serial.Lower'}
+            decls = {names[i]: 'thm' for i in names}
+            edges = certificate.array('i', [-2 - 2, -1, -1, -2 - 3, -1, -1])
+            ok_bodies = {names[1]: (0, -1), names[2]: (-1, -1), names[3]: (-1, -1)}
+            policy = {names[1]: (names[2],)}
+            self.assertEqual(certificate.require_paths(names, decls, ok_bodies, edges, policy), 1)
+            for forbidden in ('Serial.Lower', 'Serial.Prefetch', 'Serial.Many',
+                              'Serial.Compression', 'Serial.Acquires'):
+                names[3] = forbidden
+                decls = {names[i]: 'thm' for i in names}
+                bad_bodies = {names[1]: (0, 1), names[2]: (-1, -1), names[3]: (-1, -1)}
+                with self.subTest(root=root, forbidden=forbidden), self.assertRaises(AssertionError):
+                    certificate.require_paths(names, decls, bad_bodies, edges, policy)
 
 
 if __name__ == '__main__':

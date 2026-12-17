@@ -10,12 +10,31 @@ abbrev Block := Std.Array U8 64#usize
 abbrev Key := Std.Array U8 32#usize
 abbrev Arch := platform.Platform
 
-/-- The remaining core calls. No service for `hash_with`, either serial
-    route, the tree walk, context hashing, key decoding or digest equality.
-    The two optional shortcut services and prefetch are used only on Arm. -/
+abbrev Order := core.sync.atomic.Ordering
+abbrev Atomic (T S : Type _) := core.sync.atomic.Atomic T S
+abbrev Align1 := core.sync.atomic.private.Align1
+abbrev Align2 := core.sync.atomic.private.Align2
+abbrev Align8 := core.sync.atomic.private.Align8
+
+/-- External atomic, process and self-test operations observed during
+    `initialize` and `Platform::detect`. No memory-model claim. -/
+structure Startup where
+  read : Atomic U16 (Align2 U16) → Order → Result U16
+  record : Atomic U16 (Align2 U16) → U16 → U16 → Order → Order → Result (core.result.Result U16 U16)
+  pid : Result I32
+  enter : Atomic U64 (Align8 U64) → U64 → U64 → Order → Order → Result (core.result.Result U64 U64)
+  finish : Atomic U64 (Align8 U64) → U64 → Order → Result Unit
+  wait : U32 → Result I32
+  checks : Result (Arch × Usize)
+
+/-- The remaining core calls. No service for `initialize`, detection,
+    small-input turn selection, `hash_with`, either serial route, the tree
+    walk, context hashing, key decoding or digest equality. The two optional
+    shortcut services, SME2 turn atomics and prefetch are used only on Arm. -/
 class Machine where
-  detect : Result Arch
-  take : Arch → Bool → Result platform.Sme2Turn
+  startup : Startup
+  busy : Atomic Bool (Align1 U8) → Order → Result Bool
+  markBusy : Atomic Bool (Align1 U8) → Bool → Order → Result Unit
   prefetch : Usize → Arch → Bool → Result Unit
   one : Option Arch → Slice U8 → CV → U8 → Result Key
   compress : Arch → CV → Block → U8 → U64 → U8 → Result CV
@@ -25,11 +44,20 @@ class Machine where
   children : tree.PlatformKernels → Slice U8 → Usize → U64 → Result (Option (Std.Array Key 2#usize))
 
 variable [m : Machine]
-abbrev platform.Platform.detect := m.detect
-abbrev platform.Sme2Turn.take := m.take
 abbrev platform.Platform.compress_in_place := m.compress
 abbrev tree.PlatformKernels.Insts.Blake3_servil_coreTreeKernels.chunks := m.chunks
 abbrev tree.PlatformKernels.Insts.Blake3_servil_coreTreeKernels.parents := m.parents
+abbrev self_test.run_checks := m.startup.checks
+abbrev self_test.ensure_slow.getpid := m.startup.pid
+abbrev self_test.ensure_slow.usleep := m.startup.wait
+
+def core.mem.forget {T : Type _} (_ : T) : Result Unit := ok ()
+def core.sync.atomic.AtomicU16Align2U16.new (v : U16) : Result (Atomic U16 (Align2 U16)) := ok ⟨v⟩
+def core.sync.atomic.AtomicU16Align2U16.load := m.startup.read
+def core.sync.atomic.AtomicU16Align2U16.compare_exchange_weak := m.startup.record
+def core.sync.atomic.AtomicU64Align8U64.new (v : U64) : Result (Atomic U64 (Align8 U64)) := ok ⟨v⟩
+def core.sync.atomic.AtomicU64Align8U64.store := m.startup.finish
+def core.sync.atomic.AtomicU64Align8U64.compare_exchange := m.startup.enter
 
 def ct.eq_32 (x y : Key) : Result Bool := ok (CoreDigest.eq32 x y)
 def core.str.Str.as_bytes (s : Str) : Result (Slice U8) := ok s

@@ -1,4 +1,5 @@
 import Parent
+import Publication
 
 /-! One value model can implement all the service laws simultaneously.
     It does not justify a particular native kernel or pool. -/
@@ -9,8 +10,9 @@ open tree.PlatformKernels.Insts
 abbrev kernels (m : Machine) := @Blake3_servil_coreTreeKernels m
 
 abbrev reference (p : Arch) : Machine where
-  detect := ok p
-  take q _ := ok (turn q)
+  startup := Launch.warm (Launch.slot 0#u8 (tag p))
+  busy _ _ := ok false
+  markBusy _ _ _ := ok ()
   prefetch _ _ _ := ok ()
   one _ x key f := ok (digest (chunk ⟨words key,f.val.toUInt32⟩ x 0 0))
   compress _ cv b _ _ f := ok (compressed cv b f)
@@ -25,10 +27,6 @@ def Single (m : Machine) : Prop := ∀ (k : K) (x : Input), x.val.length ≤ 102
 
 theorem single_call [m : Machine] (k : K) (x : Input) :
     Blake3_servil_coreTreeKernels.chunk_root k x = m.one (selector k.platform) x k.key k.flags := rfl
-
-/-- Successful acquisition can select a *different* platform. -/
-def Acquires (m : Machine) : Prop := (∃ p, m.detect = ok p) ∧
-  ∀ p big, ∃ token, m.take p big = ok token
 
 /-- Exactly the threshold at which the caller asks for a wide turn. -/
 theorem wide_threshold : SME2_SIZED_LEN = ok 16384#usize := by

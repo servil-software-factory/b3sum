@@ -87,4 +87,72 @@ theorem stdout (other : B3sumRuntime) (lower : Serial.Lower m) (mode : Mode) (fi
   refine ⟨by simp [args_is_standard_32_exact,cmd,short],?_⟩
   simp only [printRun,found,bind_tc_ok]
   exact Delivery.of_route hp cap size layout route
+
+/-- Cold initialization through `hash_slice_32` and `emit_checked_result` for
+    short inputs (0..=1,024 B per slice and raw context). Needs only `Single`
+    and a pool-width read. -/
+noncomputable def shortCheckRun (other : B3sumRuntime) (pid : I32) (before now : U8)
+    (checks : Result (actual_api.Arch × Usize)) (seen : U16)
+    (mode : Mode) (x : S U8) (display : Str) (expected : Hash) (a : Args) (o : Buf) :=
+  Launch.afterInit m pid before now checks seen (fun h => @checkRun h pool files other mode x display expected a o)
+
+theorem short_verdict (other : B3sumRuntime) (one : Serial.Single m)
+    (pid : I32) (before now : U8) (p : actual_api.Arch) (count : Usize)
+    (mode : Mode) (fits : ShortFits mode) (x : S U8) (le : x.val.length ≤ 1024)
+    (w : Usize) (read : pool.width = ok w)
+    (display : Str) (expected : Hash) (a : Args) (o last : Buf) (b : Bool)
+    (h : shortCheckRun other pid before now (ok (p, count)) (Launch.slot now (actual_api.tag p))
+      mode x display expected a o = ok (.Ok b, last)) :
+    b = true ↔ expected.val.map byte = c2spDigest mode x.val := by
+  let m' := {m with startup := Launch.warm (Launch.slot now (actual_api.tag p))}
+  rw [shortCheckRun, Launch.afterInit_ok] at h
+  obtain ⟨d, found, value⟩ := @short_run_ready m' pool other ⟨p, Launch.published m' now p rfl⟩ one mode fits x le w read
+  simp only [checkRun, found, bind_tc_ok] at h
+  rw [@returned m' pool files other display expected (.Ok d) a o last b h,
+    core.result.Result.Ok.injEq, ← value, same]
+
+theorem short_quiet (other : B3sumRuntime) (one : Serial.Single m)
+    (pid : I32) (before now : U8) (p : actual_api.Arch) (count : Usize)
+    (mode : Mode) (fits : ShortFits mode) (x : S U8) (le : x.val.length ≤ 1024)
+    (w : Usize) (read : pool.width = ok w)
+    (display : Str) (expected : Hash) (a : Args) (q : a.command = .Check true) (o last : Buf) :
+    shortCheckRun other pid before now (ok (p, count)) (Launch.slot now (actual_api.tag p))
+      mode x display expected a o = ok (.Ok true, last) ↔
+      expected.val.map byte = c2spDigest mode x.val ∧
+      (∃ s, other.escape_terminal_text display false = ok s) ∧ last = o := by
+  let m' := {m with startup := Launch.warm (Launch.slot now (actual_api.tag p))}
+  rw [shortCheckRun, Launch.afterInit_ok]
+  let _ : B3sumRuntime := @link m' pool other
+  obtain ⟨d, found, value⟩ := @short_run_ready m' pool other ⟨p, Launch.published m' now p rfl⟩ one mode fits x le w read
+  simp only [checkRun, found, bind_tc_ok]
+  rw [quiet_accept_exact expected (CoreDigest.equal expected) display (.Ok d) a q o last,
+    core.result.Result.Ok.injEq, ← value]
+  rw [same]; rfl
+
+noncomputable def shortPrintRun (other : B3sumRuntime) (pid : I32) (before now : U8)
+    (checks : Result (actual_api.Arch × Usize)) (seen : U16)
+    (mode : Mode) (x : S U8) (path : std.path.Path) (a : Args) (o : Buf) :=
+  Launch.afterInit m pid before now checks seen (fun h => @printRun h pool files other mode x path a o)
+
+theorem short_stdout (other : B3sumRuntime) (one : Serial.Single m)
+    (pid : I32) (before now : U8) (p : actual_api.Arch) (count : Usize)
+    (mode : Mode) (fits : ShortFits mode) (x : S U8) (le : x.val.length ≤ 1024)
+    (w : Usize) (read : pool.width = ok w)
+    (a : Args) (len : U64) (fmt : args.OutputFormat) (path : std.path.Path) (v : Name)
+    (cmd : a.command = .Hash len 0#u64 fmt) (short : len.val ≤ 32)
+    (shown : named fmt → @Visible other path v) (o : Buf) (hp : o.poisoned = false)
+    (cap : o.buf.val.length ≤ 32768)
+    (size : 32768 + (record fmt v ((c2spDigest mode x.val).take len.val)).length ≤ UScalar.max .Usize) :
+    Args.is_standard_32 a = ok true ∧
+      Delivery.Settles o (record fmt v ((c2spDigest mode x.val).take len.val))
+        (shortPrintRun other pid before now (ok (p, count)) (Launch.slot now (actual_api.tag p)) mode x path a o) := by
+  let m' := {m with startup := Launch.warm (Launch.slot now (actual_api.tag p))}
+  rw [shortPrintRun, Launch.afterInit_ok]
+  let _ : B3sumRuntime := @link m' pool other
+  obtain ⟨d, found, value⟩ := @short_run_ready m' pool other ⟨p, Launch.published m' now p rfl⟩ one mode fits x le w read
+  obtain ⟨xs, layout, route⟩ := Layout.print CoreDigest.bytes d a len _ fmt path v cmd short shown
+  rw [value] at layout
+  refine ⟨by simp [args_is_standard_32_exact, cmd, short], ?_⟩
+  simp only [printRun, found, bind_tc_ok]
+  exact Delivery.of_route hp cap size layout route
 end B3sumVerify.Locked

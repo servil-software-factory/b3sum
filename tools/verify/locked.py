@@ -21,11 +21,11 @@ REGISTRY = 'registry+https://github.com/rust-lang/crates.io-index'
 CORE_ROOTS = (
     'crate::convenience::hash', 'crate::convenience::hash_with', 'crate::throughput::context_key',
     'crate::Hash::as_bytes', '{impl core::cmp::PartialEq for crate::Hash}::eq',
-    'crate::OUT_LEN', '{impl core::convert::From for crate::Hash}::from',
+    'crate::OUT_LEN', '{impl core::convert::From for crate::Hash}::from', 'crate::initialize',
 )
 CORE_CUTS = (
-    'platform::_::detect', 'platform::_::take', 'platform::_::drop', 'tree::_::chunks',
-    'tree::_::parents', 'platform::_::compress_in_place', 'ct::eq_32',
+    'platform::_::drop', 'self_test::run_checks', 'self_test::_::drop',
+    'tree::_::chunks', 'tree::_::parents', 'platform::_::compress_in_place', 'ct::eq_32',
 )
 ARM_CUTS = ('prefetch_cold', 'tree::_::children', 'tree::_::subtree', 'hash_one_chunk_root')
 POOL_ROOTS = ('crate::use_pool_for',)
@@ -41,20 +41,43 @@ def arm(target: str) -> bool:
     return target.startswith('aarch64-')
 
 
-def bind(raw: str, *, arm: bool, pool: bool) -> str:
-    """Supply only the service dictionary and qualify two shadowed namespaces.
-    Check exact recovery, leaving each call, operand and return in place.
+def bind(raw: str, *, arm: bool, pool: bool, release: bool = False) -> str:
+    """Supply only the service dictionary, qualify shadowed platform/domain
+    namespaces and convert the single release PID shift count cast.
+    Check exact byte-for-byte recovery, leaving each call and operand in place.
     """
     namespace = 'pool_api' if pool else 'actual_api'
     marker = f'namespace {namespace}\n'
     extra = 'variable [pool : Replies]\n' if pool else 'variable [m : Machine]\n'
-    assert raw.count(marker) == 1 and extra not in raw and '← actual_api.' not in raw
-    text = raw.replace(marker, marker + extra)
+    assert raw.count(marker) == 1 and extra not in raw and 'actual_api.' not in raw
+    text = raw.replace(marker, marker + extra, 1)
+    shift = 'Std.U64.wrapping_shl 1#u64 32#i32'
+    cast = 'Std.U64.wrapping_shl 1#u64 (IScalar.hcast .U32 32#i32)'
     if not pool:
+        assert cast not in raw
+        detect = 'def platform.Platform.detect : Result platform.Platform := do\n'
+        transmute = 'core.intrinsics.transmute platform.Platform code1'
+        assert raw.count(detect) == 1 and raw.count('transmute') == 1 and raw.count(transmute) == 1
+        assert transmute in raw.split(detect, 1)[1].split('\n\n', 1)[0]
         for name, count in [('platform.Sme2Turn.', 3 if arm else 2), ('domain.Domain.impl.', 2)]:
             assert text.count('← ' + name) == count, name
             text = text.replace('← ' + name, '← actual_api.' + name)
-    assert text.replace('← actual_api.', '← ').replace(extra, '') == raw
+        record = 'let (platform, checked) ← self_test.run_checks\n  platform.Platform.record platform'
+        assert text.count(record) == 1
+        text = text.replace(record, record.replace('platform.Platform.', 'actual_api.platform.Platform.'))
+        take = 'def platform.Sme2Turn.take\n  (platform : platform.Platform) (sme2_sized : Bool) :\n  Result '
+        assert text.count(take) == 1
+        before, _, rest = text.partition(take)
+        body, sep, after = rest.partition('\n\n')
+        assert body.startswith('platform.Sme2Turn') and body.count('platform.SME2_BUSY') == int(arm)
+        text = before + take + body.replace('platform.', 'actual_api.platform.') + sep + after
+        slow = 'def self_test.ensure_slow : Result Unit := do\n'
+        assert text.count(slow) == 1
+        assert text.count(shift) == text.count(slow + '  let i ← lift (' + shift + ')\n') == int(release)
+        if release:
+            text = text.replace(shift, cast, 1)
+    recovered = text.replace(cast, shift).replace('actual_api.', '').replace(extra, '')
+    assert recovered == raw
     return text
 
 
@@ -107,6 +130,9 @@ def stage(root: Path, env: dict, dest: Path, run) -> dict:
     index = archive.parent.name
     for name in ARCHIVES:
         files = package(reg, index, name)
+        if name == 'blake3-servil':
+            reexport = b'pub use blake3_servil_core::{BLOCK_LEN, BUILD_VERSION, CHUNK_LEN, ContextKey, Hash, HexError, HexHash, KEY_LEN, Mode, OUT_LEN, initialize};'
+            assert files['src/lib.rs'].count(reexport) == 1
         if name == CORE:
             for rel, contents in files.items():
                 f = dest / rel
@@ -165,10 +191,10 @@ def capture(path: Path, root: Path, target: str, prof: str, *, pool: bool) -> di
     inputs = source_inputs(path, root, target, prof, 'b3sum' if pool else 'blake3_servil_core')
     needed = {'src/main.rs'} if pool else {
         'src/lib.rs', 'src/throughput.rs', 'src/convenience.rs', 'src/platform.rs', 'src/tree.rs', 'src/ct.rs',
-        'src/hasher.rs',
+        'src/hasher.rs', 'src/self_test.rs',
     }
-    if not pool and not arm(target):
-        needed.add('src/ffi_chunk_root.rs')
+    if not pool:
+        needed.add('src/trace.rs' if arm(target) else 'src/ffi_chunk_root.rs')
     assert needed == inputs.keys(), inputs.keys()
     return inputs
 
@@ -191,14 +217,17 @@ def surfaces(raw: Path, target: str, pool: bool) -> dict:
         expected = set(POOL_CUTS)
     else:
         pins = {
-            'TypesExternal_Template.lean': 'ad47e88c2c7d16e5ec2346ddca61538e85d2a1f3b4ca557172d9c2b1a0bb5ac7',
-            'FunsExternal_Template.lean': ('8d746033c3ec207037c6cfce796d125cc4b725e96e50db6f537f906d0d430074'
+            'TypesExternal_Template.lean': ('8ad8fabea4fc5f760cd68df8e80cc7402d3a1dea1050edb608ac761d1cd1ca61'
+                                            if arm(target) else
+                                            'aad60df79f86266a192edf2f36cb30eed6cc45b38141c2c03ec25ea74e9955e1'),
+            'FunsExternal_Template.lean': ('9dcd5a41a95ceded467ba52dddadcb6b0d4fa228dcd522208e237a3d93871d20'
                                            if arm(target) else
-                                           '1a7b73eea2462bb3eabff0c34f11cf57ca54de826835d87d25ba12d1a6c588d8'),
+                                           'f94285274675ab91a7c25b85b7059318c696106487472c195ae80c69d55ba2b0'),
         }
         methods = 'tree.PlatformKernels.Insts.Blake3_servil_coreTreeKernels.'
-        expected = {'platform.Platform.detect', 'platform.Sme2Turn.take', 'platform.Platform.compress_in_place',
-                    'ct.eq_32', methods + 'chunks', methods + 'parents', 'platform.Sme2Turn.Insts.CoreOpsDropDrop.drop'}
+        expected = {'platform.Platform.compress_in_place', 'ct.eq_32', methods + 'chunks', methods + 'parents',
+                    'platform.Sme2Turn.Insts.CoreOpsDropDrop.drop', 'self_test.Failed.Insts.CoreOpsDropDrop.drop',
+                    'self_test.run_checks', 'self_test.ensure_slow.getpid', 'self_test.ensure_slow.usleep'}
         if arm(target):
             expected.update({'hash_one_chunk_root', 'prefetch_cold', methods + 'children', methods + 'subtree'})
         else:
@@ -308,7 +337,7 @@ def extract(run, w: Path, app: Path, prof: str, target: str, env: dict, *, pool:
         translation(out, funs, pool)
         result['templates'] = surfaces(raw, target, pool)
         (gen / 'Types.lean').write_bytes(types)
-        (gen / 'Funs.lean').write_text(bind(funs, arm=arm(target), pool=pool))
+        (gen / 'Funs.lean').write_text(bind(funs, arm=arm(target), pool=pool, release=(prof == 'release')))
         if not pool:
             source = (root / 'src/ct.rs').read_bytes()
             assert result['inputs']['src/ct.rs'] == sha256(source).hexdigest()
@@ -333,22 +362,26 @@ def profile_delta(dev: Path, release: Path, target: str) -> dict:
         ('Usize', 'mul', 'degree', 'CHUNK_LEN'), ('Usize', 'add', 'i3', 'ahead'),
         ('U64', 'add', 'counter', 'i6'), ('Usize', 'add', 'ln', 'rn'),
         ('Usize', 'mul', 'tree.TINY', 'CHUNK_LEN'), ('Usize', 'mul', 'tree.SMALL', 'CHUNK_LEN'),
+        ('U16', 'add', 'i', 'i1'),
     )
     ops = {'sub': '-', 'shl': '<<<', 'mul': '*', 'add': '+'}
-    assert wrapped.count('wrapping_') == len(arithmetic) + int(arm(target))
+    pid_shift = 'lift (Std.U64.wrapping_shl 1#u64 (IScalar.hcast .U32 32#i32))'
+    assert wrapped.count('wrapping_') == len(arithmetic) + 1 + int(arm(target))
     assert checked.count('wrapping_') == int(arm(target))
+    assert wrapped.count(pid_shift) == 1
+    wrapped = wrapped.replace(pid_shift, '1#u64 <<< 32#i32', 1)
     for width, op, x, y in arithmetic:
-        prefix = 'ok' if (width, op) == ('U64', 'mul') else 'lift'
+        prefix = 'ok' if (width, op) in (('U64', 'mul'), ('U16', 'add')) else 'lift'
         item = f'{prefix} (Std.{width}.wrapping_{op} {x} {y})'
         assert wrapped.count(item) == 1, item
-        wrapped = wrapped.replace(item, f'{x} {ops[op]} {y}')
+        wrapped = wrapped.replace(item, f'{x} {ops[op]} {y}', 1)
     if arm(target):
         check = '    let _ ← CHUNK_LEN + 1#usize\n'
         add = '    let i2 ← lift (Std.Usize.wrapping_add CHUNK_LEN 1#usize)'
         assert checked.count(check + add) == wrapped.count(add) == 1
         checked = checked.replace(check + add, add)
     assert checked == wrapped, 'unexpected core profile difference'
-    return dict(release_wraps=len(arithmetic), prefetch_check=arm(target))
+    return dict(release_wraps=len(arithmetic) + 1, prefetch_check=arm(target))
 
 
 # Lean paths use '/' for submodules. Platform.lean and Api/FunsExternal.lean
@@ -356,7 +389,8 @@ def profile_delta(dev: Path, release: Path, target: str) -> dict:
 PROOFS = (
     'Theorems', 'Split', 'Walk/Cut', 'Walk/Chunks', 'Walk/Codec', 'Walk/Contract', 'Walk/Steps',
     'Walk/Wide', 'Walk/Children', 'Walk/Hash', 'Walk/Model', 'Bytes', 'Key', 'Compare', 'Schedule',
-    'Encode', 'Parent', 'Service', 'Platform', 'Serial', 'Modes', 'Join', 'Report', 'Positioned',
+    'Encode', 'Parent', 'Publication', 'Service', 'Platform', 'Serial', 'Modes', 'Short', 'Initialize',
+    'Join', 'Report', 'Positioned',
 )
 API = ('Api/TypesExternal', 'Api/Types', 'Api/Loads', 'Api/Digest', 'Api/Calls', 'Api/FunsExternal', 'Api/Funs')
 POOL = ('Pool/Types', 'Pool/FunsExternal', 'Pool/Funs')
@@ -374,14 +408,21 @@ CLAIMS = (
     'Split.left_len', 'Split.walk', 'Split.refused', 'Walk.root_children', 'Walk.hash', 'Walk.realized',
     'OneBlock.KeyLoad.load', 'OneBlock.KeyLoad.layout', 'OneBlock.Encode.output',
     'Serial.parent_call', 'Serial.parent', 'Serial.single_call', 'Serial.wide_threshold',
-    'Serial.degree', 'Serial.batches', 'Serial.route', 'Serial.consistent', 'Serial.on_platform',
-    'Serial.from_platform', 'Serial.cold', 'Serial.regular', 'Serial.context', 'Serial.domain_ready',
-    'Serial.key', 'Serial.hash_with', 'Serial.hash',
-    'B3sumVerify.Locked.key_map', 'B3sumVerify.Locked.serial_digest', 'B3sumVerify.Locked.calls',
-    'B3sumVerify.Locked.digest', 'B3sumVerify.Locked.no_pool', 'B3sumVerify.Locked.returned',
-    'B3sumVerify.Locked.verdict',
-    'B3sumVerify.Locked.quiet', 'B3sumVerify.Locked.stdout', 'B3sumVerify.Locked.positioned',
-    'B3sumVerify.Locked.file_verdict',
+    'Serial.degree', 'Serial.batches', 'Serial.local_turn', 'Serial.route', 'Serial.short_route',
+    'Serial.consistent', 'Serial.on_platform', 'Serial.from_platform', 'Serial.cold', 'Serial.regular',
+    'Serial.context', 'Serial.domain_ready', 'Serial.key', 'Serial.hash_with', 'Serial.hash',
+    'Serial.short_on', 'Serial.short_from', 'Serial.short_cold', 'Serial.short_regular',
+    'Serial.short_context', 'Serial.short_domain', 'Serial.short_key', 'Serial.short_hash_with', 'Serial.short_hash',
+    'Launch.tags', 'Launch.low_byte', 'Launch.replace', 'Launch.initial', 'Launch.inspected',
+    'Launch.published', 'Launch.premature', 'Launch.owner_value', 'Launch.slow', 'Launch.record_step',
+    'Launch.first', 'Launch.reused', 'Launch.too_early', 'Launch.afterInit_eq', 'Launch.afterInit_ok',
+    'B3sumVerify.Locked.key_map', 'B3sumVerify.Locked.short_key_map', 'B3sumVerify.Locked.serial_digest',
+    'B3sumVerify.Locked.calls', 'B3sumVerify.Locked.digest', 'B3sumVerify.Locked.no_pool',
+    'B3sumVerify.Locked.short_serial_digest', 'B3sumVerify.Locked.short_run_ready', 'B3sumVerify.Locked.short_digest',
+    'B3sumVerify.Locked.returned', 'B3sumVerify.Locked.verdict', 'B3sumVerify.Locked.quiet',
+    'B3sumVerify.Locked.stdout', 'B3sumVerify.Locked.short_verdict', 'B3sumVerify.Locked.short_quiet',
+    'B3sumVerify.Locked.short_stdout', 'B3sumVerify.Locked.positioned', 'B3sumVerify.Locked.file_verdict',
+    'B3sumVerify.Locked.short_file_verdict',
 )
 DEFINITIONS = (
     'pool_api.POOL_LEN', 'pool_api.POOL_START_LEN', 'pool_api.try_init_parallel_pool', 'pool_api.use_pool_for',
@@ -394,6 +435,12 @@ DEFINITIONS = (
     'actual_api.platform.words_from_le_bytes_32', 'actual_api.platform.words_from_le_bytes_32_loop.body',
     'actual_api.hash_serial', 'actual_api.hash_serial_from', 'actual_api.hash_serial_cold',
     'actual_api.hash_serial_on', 'actual_api.platform.Platform.simd_degree',
+    'actual_api.low_byte_u16', 'actual_api.initialize', 'actual_api.self_test.ensure',
+    'actual_api.self_test.ensure_slow', 'actual_api.self_test.ensure_slow_loop.body', 'actual_api.self_test.run',
+    'actual_api.platform.is_initialized', 'actual_api.platform.is_initialized_word', 'actual_api.platform.with_platform',
+    'actual_api.platform.Platform.detect', 'actual_api.platform.Platform.record',
+    'actual_api.platform.Platform.record_loop.body', 'actual_api.platform.Sme2Turn.take',
+    'Launch.cold', 'Launch.warm', 'Launch.afterInit', 'Launch.gate',
     'actual_api.tree.PlatformKernels.Insts.Blake3_servil_coreTreeKernels',
     'actual_api.tree.PlatformKernels.Insts.Blake3_servil_coreTreeKernels.chunk_root',
     'actual_api.tree.PlatformKernels.Insts.Blake3_servil_coreTreeKernels.parent_root',
@@ -403,6 +450,7 @@ DEFINITIONS = (
     'actual_api.hasher.le_bytes', 'actual_api.hasher.le_bytes_loop.body', 'Serial.modeDomain',
     'B3sumVerify.Locked.variant', 'B3sumVerify.Locked.link', 'B3sumVerify.Locked.run',
     'B3sumVerify.Locked.serial', 'B3sumVerify.Locked.checkRun', 'B3sumVerify.Locked.printRun',
+    'B3sumVerify.Locked.shortCheckRun', 'B3sumVerify.Locked.shortPrintRun',
 )
 
 
@@ -429,7 +477,7 @@ def check_record(w: Path, root: Path, data: dict, target: str, prof: str, home: 
         assert (gen / 'Types.lean').read_bytes() == (raw / 'Types.lean').read_bytes()
         funs = (raw / 'Funs.lean').read_text()
         translation((raw / 'aeneas.log').read_text(), funs, pool)
-        assert (gen / 'Funs.lean').read_text() == bind(funs, arm=arm(target), pool=pool)
+        assert (gen / 'Funs.lean').read_text() == bind(funs, arm=arm(target), pool=pool, release=(prof == 'release'))
         assert receipt['generated'] == {f.name: sha256(f.read_bytes()).hexdigest() for f in gen.glob('*.lean')}
     result, meta = core_equality.generate((src / 'src/ct.rs').read_text(), arm(target))
     assert (w / 'gen/Api/Digest.lean').read_bytes() == result and data['core']['comparison'] == meta

@@ -142,4 +142,71 @@ theorem transfer (sender : B3sumRuntime) (lower : Serial.Lower m) (mode : Locked
     obtain ⟨next,out,ok',_⟩ := (iff' (original s h) sl receiver calls mode fits y serial q quiet' b b tail).mpr
       ⟨rfl,room,rfl,label,digest.trans equal,displays sl label,rfl⟩
     exact ⟨next,out,_,_,_,ok'⟩
+
+/-- End-to-end short-input interchange (0..=1,024 B per slice and raw context):
+    both producer and independent recipient start from cold `initialize()` and
+    require only `Serial.Single` and a pool-width read (`Serial.Lower` is unused). -/
+theorem short_transfer (sender : B3sumRuntime) (one : Serial.Single m)
+    (pid : I32) (before now : U8) (p : actual_api.Arch) (count : Usize)
+    (mode : Locked.Mode) (fits : Locked.ShortFits mode) (x : Slice U8) (le : x.val.length ≤ 1024)
+    (w : Usize) (width : pool_api.Replies.width = ok w)
+    (a : b3sum_api.Args) (bsd : Bool) (s : String) (v : Layout.Name) (good : valid s) (ne : s ≠ "")
+    (cmd : a.command = .Hash 32#u64 0#u64 (format bsd)) (shown : @Layout.Visible sender s v)
+    (flag : v.escaped = marker s) (bytes : v.text.val.map byte = raw (text s))
+    (o : Layout.Buf) (hp : o.poisoned = false) (cap : o.buf.val.length ≤ 32768)
+    (size : 32768 + cost bsd s ≤ UScalar.max .Usize) :
+    ∃ h, Launch.afterInit m pid before now (ok (p, count)) (Launch.slot now (actual_api.tag p))
+        (fun m' => @Locked.run m' _ sender mode x) = ok h ∧
+      h.val.map byte = c2spDigest mode x.val ∧
+      Delivery.Settles o ((packet bsd s h).map byte)
+        (Locked.shortPrintRun sender pid before now (ok (p, count)) (Launch.slot now (actual_api.tag p))
+          mode x s a o) ∧
+      ∀ [client : actual_api.Machine] [workers : pool_api.Replies] [FileCalls] [manifest_api.Services]
+        {S : Type} {d : Line.Reader S} {view : S → List U8},
+      Line.Faithful d view → Line.Ready d → ∀ r initial tail, view r = packet bsd s h ++ tail →
+      ∀ receiver : B3sumRuntime, Serial.Single client →
+      ∀ (pid' : I32) (before' now' : U8) (p' : actual_api.Arch) (count' : Usize) (w' : Usize),
+      workers.width = ok w' →
+      (∀ sl : Std.Str, sl.val.map byte = raw (shownText s) → ∃ z, receiver.escape_terminal_text sl false = ok z) →
+      ∀ y : Slice U8, y.val.length ≤ 1024 → ∀ q : b3sum_api.Args, q.command = .Check true →
+      ∀ b, (∃ next out e sl last,
+        ShortCompared pid' before' now' (ok (p', count')) (Launch.slot now' (actual_api.tag p'))
+          d r next initial out e sl receiver mode y q b last) ↔
+        cost bsd s ≤ 1048576 ∧ c2spDigest mode x.val = c2spDigest mode y.val := by
+  let m' := {m with startup := Launch.warm (Launch.slot now (actual_api.tag p))}
+  obtain ⟨h, hash, digest⟩ := @Locked.short_run_ready m' _ sender ⟨p, Launch.published m' now p rfl⟩
+    one mode fits x le w width
+  have record : Layout.record (format bsd) v ((c2spDigest mode x.val).take (32#u64).val) = (packet bsd s h).map byte := by
+    rw [← digest, List.take_of_length_le (by simp), packet, map_byte_u8of, layout bsd s h v flag bytes]
+  have sent := Locked.short_stdout sender one pid before now p count mode fits x le w width a _ _ s v
+    cmd (by decide) (fun _ => shown) o hp cap (by rwa [record, packetSize])
+  rw [record] at sent
+  refine ⟨h, by rw [Launch.afterInit_ok]; exact hash, digest, sent.2, ?_⟩
+  intro client workers files services S d view law ready r initial tail stream receiver one'
+    pid' before' now' p' count' w' width' displays y le' q quiet' b
+  obtain ⟨frame, remaining⟩ := boundary bsd s h good tail
+  have nonempty : packet bsd s h ≠ [] := by
+    have c := countBytes bsd s h
+    intro e; rw [e, List.length_nil, cost] at c; split at c <;> omega
+  constructor
+  · rintro ⟨next, out, e, sl, last, passed⟩
+    have hq := (short_quiet law ready r initial e sl receiver one' pid' before' now' p' count'
+      mode fits y le' w' width' q quiet' b last (view next)).mp ⟨next, out, passed, rfl⟩
+    simp only [stream, frame, remaining, countBytes] at hq
+    obtain ⟨_, room, _, rec', _, equal, _⟩ := hq
+    obtain rfl := (same good ne _ room).mp rec'
+    exact ⟨room, digest.symm.trans equal⟩
+  · rintro ⟨room, equal⟩
+    have small : ((raw (shownText s)).map u8of).length ≤ Usize.max := by
+      rw [List.length_map, Escape.width]
+      have big := usize_max_ge; rw [UScalar.max_USize_eq] at big
+      unfold cost at room; omega
+    let sl := Slice.from _ small
+    have label : sl.val.map byte = raw (shownText s) := by rw [show sl.val = _ from Slice.from_val .., map_byte_u8of]
+    have hq := (short_quiet law ready r initial (original s h) sl receiver one' pid' before' now' p' count'
+      mode fits y le' w' width' q quiet' b b tail).mpr
+    simp only [stream, frame, remaining, countBytes] at hq
+    obtain ⟨next, out, ok', _⟩ := hq ⟨trivial, room, nonempty, (same good ne _ room).mpr rfl,
+      by rw [labelEq]; exact label, digest.trans equal, displays sl label, trivial⟩
+    exact ⟨next, out, _, _, _, ok'⟩
 end B3sumVerify.Escape

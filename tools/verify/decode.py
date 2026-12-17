@@ -23,11 +23,11 @@ CLAIMS = ('DecodeFlow.lookup', 'DecodeFlow.checked', *certificate.escape(
     'append width rebuild utf8 front counted len before after hit miss separate encoded length noBrace unique digit '
     'shift shifted next advance accumulate value lead first final trailing nonempty short unknown octets bad hex '
     'digit_inj splitClose unicode token branch accepts progress start total success failure bounded spelled resolved '
-    'entry label framed quiet character inverse plainOutput clean recovers distinct recordName parseOutput '
-    'countBytes boundary source issue recheck transfer'))
+    'entry label framed quiet short_quiet character inverse plainOutput clean recovers distinct recordName parseOutput '
+    'countBytes boundary source issue recheck transfer short_transfer'))
 DEFINITIONS = ('DecodeFlow.original', 'DecodeFlow.adapted',
     *(s for s in certificate.DECODE_CODE if s not in parse_line.DEFINITIONS),
-    *certificate.escape('linked Compared Name Record number spelling render packet shownText cost marker text original'))
+    *certificate.escape('linked Compared ShortCompared Name Record number spelling render packet shownText cost marker text original'))
 
 TEMPLATES = {
     'FunsExternal_Template.lean': 'acddaa3fada79b1ce012e8827551dc5aaac111072369fa4259132f6d2e749507',

@@ -12,8 +12,9 @@ structure Lower (m : Machine) : Prop where
   one : Single m
   batches : Many m
 
-theorem consistent (p : Arch) : Lower (reference p) ∧ (reference p).detect = ok p := by
-  refine ⟨⟨⟨⟨p,rfl⟩,fun q _ => ⟨turn q,rfl⟩⟩,prefetchReference p,?_,?_,manyReference p⟩,rfl⟩
+theorem consistent (p : Arch) : Lower (reference p) ∧ @platform.Platform.detect (reference p) = ok p := by
+  have det : @platform.Platform.detect (reference p) = ok p := Launch.published (reference p) 0#u8 p rfl
+  refine ⟨⟨⟨⟨p,det⟩,takeReference p⟩,prefetchReference p,?_,?_,manyReference p⟩,det⟩
   · exact fun _ _ _ _ => rfl
   · exact fun _ _ _ => rfl
 
@@ -46,14 +47,14 @@ theorem cold (lower : Lower m) (x : Input) (key : CV) (f : U8) :
     ∃ h, hash_serial_cold x key f = ok h ∧ h.val.map byte =
       (Blake3.blake3 (words key) f.val.toUInt32 (bytes x.val) 32).data.toList := by
   obtain ⟨p,detected⟩ := lower.acquisition.1
-  rw [hash_serial_cold,platform.Platform.detect,detected,bind_ok]
+  rw [hash_serial_cold,detected,bind_ok]
   exact from_platform lower x key f p true
 
 theorem regular (lower : Lower m) (x : Input) (key : CV) (f : U8) :
     ∃ h, hash_serial x key f = ok h ∧ h.val.map byte =
       (Blake3.blake3 (words key) f.val.toUInt32 (bytes x.val) 32).data.toList := by
   obtain ⟨p,detected⟩ := lower.acquisition.1
-  rw [hash_serial,platform.Platform.detect,detected,bind_ok]
+  rw [hash_serial,detected,bind_ok]
   exact from_platform lower x key f p false
 
 end Serial

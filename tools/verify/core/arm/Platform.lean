@@ -43,27 +43,54 @@ def Prefetch (m : Machine) : Prop := ∀ n p, 1025 ≤ n.val ∧ n.val < 65536 �
 
 theorem prefetchReference (p : Arch) : Prefetch (reference p) := fun _ _ _ => rfl
 
+/-- Successful acquisition can select a *different* platform. -/
+def Acquires (m : Machine) : Prop := Launch.Ready m ∧
+  ∀ p big, ∃ token, @platform.Sme2Turn.take m p big = ok token
+
+/-- Small requests never touch the SME2 busy flag; even failing atomics succeed. -/
+theorem local_turn [m : Machine] (p : Arch) : platform.Sme2Turn.take p false = ok (turn p) := by
+  simp [platform.Sme2Turn.take, turn]
+
+theorem takeReference (p q : Arch) (big : Bool) :
+    ∃ token, @platform.Sme2Turn.take (reference p) q big = ok token := by
+  cases big
+  · exact ⟨turn q, @local_turn (reference p) q⟩
+  · cases q
+    · exact ⟨turn .NEON, by simp [platform.Sme2Turn.take, turn]⟩
+    · have h1 : (reference p).busy ⟨false⟩ .Relaxed = ok false := rfl
+      have h2 : (reference p).markBusy ⟨false⟩ true .Relaxed = ok () := rfl
+      exact ⟨⟨.SME2, true⟩, by
+        simp [platform.Sme2Turn.take, platform.SME2_BUSY, core.sync.atomic.AtomicBoolAlign1U8.new,
+          core.sync.atomic.AtomicBoolAlign1U8.load, core.sync.atomic.AtomicBoolAlign1U8.store, h1, h2]⟩
+
 variable [m : Machine]
 
 /-- No success assumptions. Check the cold bit, both endpoints, the
     platform of the acquired turn, the flag and failure propagation. -/
 theorem route (p : Arch) (x : Input) (key : CV) (f : U8) (cold : Bool) :
-    hash_serial_from p x key f cold = Std.bind (m.take p (decide (16384 ≤ x.val.length))) fun token => (do
+    hash_serial_from p x key f cold = Std.bind (platform.Sme2Turn.take p (decide (16384 ≤ x.val.length))) fun token => (do
       if cold then
         if 1025 ≤ x.val.length ∧ x.val.length < 65536 then m.prefetch x.len token.platform false else ok ()
       else ok ()
       hash_serial_on x key f token.platform) := by
   have threshold : x.len ≥ 16384#usize ↔ 16384 ≤ x.val.length := by
     rw [ge_iff_le,UScalar.le_equiv,lit]; rfl
-  simp only [hash_serial_from,wide_threshold,bind_ok,platform.Sme2Turn.take,threshold,
+  simp only [hash_serial_from,wide_threshold,bind_ok,threshold,
     bounds,Std.lift,test,decide_eq_true_eq,platform.Sme2Turn.impl.platform,prefetch_cold,
     show x.len.val = x.val.length by simp]
 
 theorem selected (hint : Prefetch m) (p : Arch) (x : Input) (key : CV) (f : U8) (cold : Bool) :
-    hash_serial_from p x key f cold = Std.bind (m.take p (decide (16384 ≤ x.val.length))) fun token =>
+    hash_serial_from p x key f cold = Std.bind (platform.Sme2Turn.take p (decide (16384 ≤ x.val.length))) fun token =>
       hash_serial_on x key f token.platform := by
   rw [route]; congr 1; funext token
   by_cases inRange : 1025 ≤ x.val.length ∧ x.val.length < 65536
   · simp [inRange,hint x.len token.platform inRange]
   · simp [inRange]
+
+theorem short_route (p : Arch) (x : Input) (key : CV) (f : U8) (cold : Bool) (le : x.val.length ≤ 1024) :
+    hash_serial_from p x key f cold = hash_serial_on x key f p := by
+  have notWide : ¬(16384 ≤ x.val.length) := by omega
+  have notPre : ¬(1025 ≤ x.val.length ∧ x.val.length < 65536) := by omega
+  rw [route, decide_eq_false notWide, local_turn, bind_ok]
+  simp [turn, notPre]
 end Serial

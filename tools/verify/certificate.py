@@ -43,7 +43,26 @@ SERIAL = ('B3sumVerify.Locked.run', 'b3sum_api.hash_slice_32', 'B3sumVerify.Lock
           'actual_api.hash_serial_on', 'actual_api.tree.hash', 'actual_api.tree.wide',
           'actual_api.tree.children_loop.body', 'actual_api.tree.root_children',
           'actual_api.tree.PlatformKernels.Insts.Blake3_servil_coreTreeKernels.parent_root',
-          'actual_api.hasher.le_bytes_loop.body')
+          'actual_api.hasher.le_bytes_loop.body',
+          'actual_api.platform.Platform.detect', 'actual_api.platform.Sme2Turn.take')
+STARTUP = ('Launch.afterInit', 'Launch.cold', 'Launch.warm', 'actual_api.initialize',
+           'actual_api.self_test.ensure', 'actual_api.platform.is_initialized', 'actual_api.low_byte_u16',
+           'actual_api.self_test.ensure_slow', 'actual_api.self_test.ensure_slow_loop.body',
+           'actual_api.self_test.run', 'actual_api.platform.Platform.record',
+           'actual_api.platform.Platform.record_loop.body', 'actual_api.platform.with_platform',
+           'actual_api.platform.Platform.detect', 'actual_api.platform.Sme2Turn.take')
+SHORT_SERIAL = STARTUP + (
+    'B3sumVerify.Locked.run', 'b3sum_api.hash_slice_32', 'B3sumVerify.Locked.link',
+    'pool_api.use_pool_for', 'B3sumVerify.Locked.variant', 'B3sumVerify.Locked.serial',
+    'actual_api.convenience.hash_with', 'actual_api.Mode.key', 'actual_api.domain.Domain.from_mode',
+    'actual_api.throughput.context_key', 'actual_api.platform.words_from_le_bytes_32_loop.body',
+    'actual_api.hash_serial', 'actual_api.hash_serial_cold', 'actual_api.hash_serial_from',
+    'actual_api.hash_serial_on', 'actual_api.tree.hash',
+    'actual_api.tree.PlatformKernels.Insts.Blake3_servil_coreTreeKernels.chunk_root')
+SHORT_STEPS = ('Launch.first', 'Launch.published', 'Launch.record_step', 'Launch.replace', 'Launch.slow',
+    'Serial.local_turn', 'Serial.short_route', 'Serial.short_on', 'Serial.short_hash_with',
+    'Serial.short_context', 'OneBlock.KeyLoad.load', 'Schedule.below', 'B3sumVerify.Locked.short_run_ready')
+SHORT_PROOF = SHORT_SERIAL + C2SP + SHORT_STEPS
 CHECKED = ('b3sum_api.check.emit_checked_result', 'B3sumRuntime.b3_hash_eq',
            'actual_api.Hash.Insts.CoreCmpPartialEqHash.eq', 'actual_api.ct.eq_32', 'CoreDigest.eq32', 'CoreDigest.load')
 SERIAL_PROOF = SERIAL + C2SP + ('B3sumVerify.Locked.digest', 'Serial.hash_with', 'Serial.context',
@@ -98,9 +117,20 @@ PARSE_PROOF = (PARSE, *CONSTRUCT, 'B3sumVerify.Parse.constructed', 'B3sumVerify.
     'B3sumVerify.Parse.delimited', 'B3sumVerify.encodeHex')
 PARSE_JOIN = PARSE_PROOF + ('B3sumVerify.Parse.grammar',)
 PASSED = 'B3sumVerify.Parse.Passed'
+SHORT_PASSED = 'B3sumVerify.Parse.ShortPassed'
 ENTRY = ('B3sumVerify.Line.standard', CAP, LINE, 'B3sumVerify.Parse.readAs', PARSE,
          'B3sumVerify.Parse.application', 'b3sum_api.check.ParsedCheckLine.display_str',
          'B3sumVerify.Locked.checkRun', 'B3sumRuntime.escape_terminal_text', *SERIAL, *CHECKED)
+SHORT_ENTRY = ('B3sumVerify.Line.standard', CAP, LINE, 'B3sumVerify.Parse.readAs', PARSE,
+               'B3sumVerify.Parse.application', 'b3sum_api.check.ParsedCheckLine.display_str',
+               'B3sumVerify.Locked.shortCheckRun', 'B3sumRuntime.escape_terminal_text',
+               *SHORT_SERIAL, *CHECKED)
+SHORT_ROOTS = frozenset((
+    'B3sumVerify.Locked.short_digest', 'B3sumVerify.Locked.short_verdict',
+    'B3sumVerify.Locked.short_quiet', 'B3sumVerify.Locked.short_stdout',
+    'B3sumVerify.Locked.short_file_verdict', 'B3sumVerify.Parse.short_quiet',
+    'B3sumVerify.Escape.short_quiet', 'B3sumVerify.Escape.short_transfer',
+))
 
 DECODE = 'decode_api.check.unescape'
 DECODE_BODIES = ('decode_api.check.hex_half_byte',
@@ -123,6 +153,7 @@ DECODE_CODE = (DECODE, *DECODE_CALLS)
 ESCAPE = 'B3sumVerify.Escape.'
 LINKED = ESCAPE + 'linked'
 COMPARED = ESCAPE + 'Compared'
+SHORT_COMPARED = ESCAPE + 'ShortCompared'
 
 
 def escape(symbols):
@@ -146,6 +177,8 @@ PATHS = {
         'B3sumVerify.Parse.grammar', 'B3sumVerify.Parse.names', 'b3sum_api.check.ParsedCheckLine.display_str',
         'B3sumVerify.Parse.display'),
     ESCAPE + 'quiet': RESOLVE + (COMPARED, 'B3sumVerify.Parse.quiet', PASSED, *(a for a in ENTRY if a != PARSE), *C2SP),
+    ESCAPE + 'short_quiet': RESOLVE + (SHORT_COMPARED, 'B3sumVerify.Parse.short_quiet', SHORT_PASSED,
+        *(a for a in SHORT_ENTRY if a != PARSE), *C2SP, *SHORT_STEPS),
     ESCAPE + 'parseOutput': (*escape('recordName clean character inverse Token Reads success linked'),
         'B3sumVerify.Parse.grammar', PARSE, DECODE),
     ESCAPE + 'distinct': escape('recovers inverse success marker text plainOutput shownText') + (DECODE,),
@@ -156,9 +189,17 @@ PATHS = {
     ESCAPE + 'transfer': (*escape('issue recheck cost shownText packet Compared linked'),
         DECODE, 'B3sumVerify.Locked.printRun', 'B3sumVerify.Delivery.Settles', 'b3sum_api.output.print_hash_output',
         'b3sum_api.libc.unix.write', *ENTRY, *C2SP),
+    ESCAPE + 'short_transfer': (*escape('short_quiet cost shownText packet ShortCompared linked'),
+        DECODE, 'B3sumVerify.Locked.shortPrintRun', 'B3sumVerify.Locked.short_stdout',
+        'B3sumVerify.Delivery.Settles', 'b3sum_api.output.print_hash_output',
+        'b3sum_api.libc.unix.write', *SHORT_ENTRY, *C2SP, *SHORT_STEPS),
     'B3sumVerify.Parse.quiet': ENTRY + (PASSED, 'B3sumVerify.Parse.framed', 'B3sumVerify.Parse.display',
         'B3sumVerify.Parse.grammar', 'B3sumVerify.Parse.Form', 'B3sumVerify.Line.at_limit', 'B3sumVerify.Line.returns',
         'B3sumVerify.Locked.quiet', 'B3sumVerify.quiet_accept_exact', 'CoreDigest.equal', *C2SP),
+    'B3sumVerify.Parse.short_quiet': SHORT_ENTRY + C2SP + SHORT_STEPS + (SHORT_PASSED, 'B3sumVerify.Parse.framed',
+        'B3sumVerify.Parse.display', 'B3sumVerify.Parse.grammar', 'B3sumVerify.Parse.Form',
+        'B3sumVerify.Line.at_limit', 'B3sumVerify.Line.returns', 'B3sumVerify.Locked.short_quiet',
+        'B3sumVerify.quiet_accept_exact', 'CoreDigest.equal'),
     'ParseFlow.checked': ('ParseFlow.original', 'ParseFlow.factored', 'LineFlow.Program.round',
                           'LineFlow.Code.expand', 'LineFlow.Tree.valid'),
     'B3sumVerify.Parse.grammar': PARSE_PROOF + PARSE_CALLS,
@@ -194,6 +235,16 @@ PATHS = {
         'actual_api.Hash.as_bytes', 'B3sumVerify.Layout.print', 'B3sumVerify.Delivery.of_route'),
     'B3sumVerify.Locked.file_verdict': SERIAL_PROOF + CHECKED + ('B3sumVerify.Locked.verdict',
         'Schedule.decision', 'B3sumVerify.Input.report', 'b3sum_api.file_end.finish_positioned_hash'),
+    'Launch.first': ('Launch.inspected', 'Launch.slow', 'Launch.record_step', 'Launch.replace'),
+    'Launch.reused': ('Launch.inspected',),
+    'Launch.too_early': ('Launch.premature', 'actual_api.convenience.hash'),
+    'B3sumVerify.Locked.short_digest': SHORT_PROOF + ('Launch.afterInit_eq', 'Schedule.decision', 'Schedule.threshold'),
+    'B3sumVerify.Locked.short_verdict': SHORT_PROOF + CHECKED + ('Launch.afterInit_ok', 'CoreDigest.equal', 'B3sumVerify.report_true_iff'),
+    'B3sumVerify.Locked.short_quiet': SHORT_PROOF + CHECKED + ('Launch.afterInit_ok', 'CoreDigest.equal', 'B3sumVerify.quiet_accept_exact'),
+    'B3sumVerify.Locked.short_stdout': DELIVERY + SHORT_SERIAL + SHORT_STEPS + ('Launch.afterInit_ok',
+        'actual_api.Hash.as_bytes', 'B3sumVerify.Layout.print', 'B3sumVerify.Delivery.of_route'),
+    'B3sumVerify.Locked.short_file_verdict': SHORT_PROOF + CHECKED + ('Launch.afterInit_ok',
+        'B3sumVerify.Locked.returned', 'B3sumVerify.Input.report', 'b3sum_api.file_end.finish_positioned_hash'),
     'B3sumVerify.Hex.encoded': HEX + ('B3sumVerify.Hex.step', 'B3sumVerify.Hex.split_byte'),
     'B3sumVerify.write_hash_text_c2sp': HEX + ('B3sumVerify.hex_request', 'B3sumVerify.Hex.encoded'),
     'B3sumVerify.Writes.exact_writes': WRITER,
@@ -221,14 +272,21 @@ EXECUTION = {
     DECODE: DECODE_CALLS,
     LINKED: DECODE_CODE,
     COMPARED: (LINKED, PASSED, *ENTRY, *PARSE_CALLS, *(s for s in DECODE_CODE if s not in PARSE_CALLS)),
+    SHORT_COMPARED: (LINKED, SHORT_PASSED, *SHORT_ENTRY, *PARSE_CALLS, *(s for s in DECODE_CODE if s not in PARSE_CALLS)),
     PASSED: ENTRY,
+    SHORT_PASSED: SHORT_ENTRY,
     PARSE: PARSE_CALLS + CONSTRUCT,
     LINE: LINE_CALLS,
     'B3sumVerify.Line.standard': (CAP, LINE, *LINE_CALLS),
     'b3sum_api.hash_slice_32': ('B3sumRuntime.use_pool_for', 'B3sumRuntime.b3_hash_with'),
     'B3sumVerify.Locked.checkRun': SERIAL + CHECKED,
+    'B3sumVerify.Locked.shortCheckRun': SHORT_SERIAL + CHECKED,
     'B3sumVerify.Locked.printRun': SERIAL + ('actual_api.Hash.as_bytes', 'B3sumRuntime.b3_hash_as_bytes',
         'B3sumVerify.Delivery.emit', 'b3sum_api.output.print_hash_output', 'b3sum_api.libc.unix.write'),
+    'B3sumVerify.Locked.shortPrintRun': SHORT_SERIAL + ('actual_api.Hash.as_bytes', 'B3sumRuntime.b3_hash_as_bytes',
+        'B3sumVerify.Delivery.emit', 'b3sum_api.output.print_hash_output', 'b3sum_api.libc.unix.write'),
+    'actual_api.platform.Platform.detect': ('actual_api.low_byte_u16', 'actual_api.platform.not_initialized',
+        'actual_api.core.intrinsics.transmute', 'actual_api.core.sync.atomic.AtomicU16Align2U16.load'),
     'B3sumVerify.Delivery.emit': (
         'b3sum_api.output.print_hash_output', 'b3sum_api.output.write_formatted_line',
         'b3sum_api.output.print_hash_output.closure.Insts.CoreOpsFunctionFnOnceTupleMut5OutBufResultTupleError.call_once',
@@ -278,13 +336,13 @@ def require_paths(names, declarations, bodies, edges, policy, *, execution=False
                                                 'Blake3.', 'manifest_api.')), (root, name)
                 if execution and (linked or parser):
                     assert not name.startswith(('DecodeFlow.', ESCAPE)) or (
-                        root == COMPARED and name == LINKED), (root, name)
+                        root in (COMPARED, SHORT_COMPARED) and name == LINKED), (root, name)
                     assert name != 'B3sumVerify.encodeHex', (root, name)
-                if execution and root in (PASSED, COMPARED):
+                if execution and root in (PASSED, SHORT_PASSED, COMPARED, SHORT_COMPARED):
                     # The single-record join may use the reader and the
                     # value adapters, but never the grammar or byte oracle.
                     if name.startswith(('ParseFlow.', 'LineFlow.', 'B3sumVerify.Parse.', 'B3sumVerify.Line.')):
-                        assert name in (PASSED, 'B3sumVerify.Parse.Entry', 'B3sumVerify.Parse.application',
+                        assert name in (PASSED, SHORT_PASSED, 'B3sumVerify.Parse.Entry', 'B3sumVerify.Parse.application',
                             'B3sumVerify.Parse.readAs', 'B3sumVerify.Line.standard', 'B3sumVerify.Line.Reader',
                             'B3sumVerify.Line.Buffer'), (root, name)
                 if reader:
@@ -292,6 +350,9 @@ def require_paths(names, declarations, bodies, edges, policy, *, execution=False
                         'B3sumVerify.Line.Reader', 'B3sumVerify.Line.Buffer'), (root, name)
                 if linked:
                     assert name not in ('B3sumVerify.Blake3Contract', 'B3sumVerify.HostContract'), (root, name)
+                    if not execution and root in SHORT_ROOTS:
+                        assert name not in ('Serial.Lower', 'Serial.Prefetch', 'Serial.Many',
+                                            'Serial.Compression', 'Serial.Acquires'), (root, name)
                     if execution:
                         assert not name.startswith('Blake3.') and name not in (
                             'Serial.reference', 'Walk.exampleOps', 'B3sumVerify.exampleRuntime',

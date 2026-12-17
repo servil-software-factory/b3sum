@@ -406,12 +406,36 @@ SERIAL_CONTROLS = (
      'context.as_bytes(), IV, DERIVE_KEY_CONTEXT | 1)', 'Modes', 'release'),
     ('serial_flags', 'core/src/convenience.rs', 'crate::hash_serial_cold(input, key, flags)',
      'crate::hash_serial_cold(input, key, 0)', 'Modes', 'dev'),
+    ('core_acquire', 'core/src/platform.rs',
+     'is_initialized_word(DETECTED.load(core::sync::atomic::Ordering::Acquire))',
+     'is_initialized_word(DETECTED.load(core::sync::atomic::Ordering::Relaxed))', 'Publication', 'dev'),
+    ('core_premature', 'core/src/platform.rs', '        if code == 0 {',
+     '        if code == 0 && DETECTED.load(core::sync::atomic::Ordering::Relaxed) == 0 {', 'Publication', 'dev'),
+    ('core_mask', 'core/src/platform.rs', '(detected & 0xff00) + platform as u16',
+     '(detected & 0x7f00) + platform as u16', 'Publication', 'release'),
+    ('core_owner', 'core/src/self_test.rs', '| u64::from(unsafe { getpid() }.cast_unsigned());',
+     '| u64::from(unsafe { getpid() }.cast_unsigned()) | 1;', 'Initialize', 'dev'),
+    ('core_claim', 'core/src/self_test.rs',
+     '        match INIT_STATE.compare_exchange(expected, running_tag, Acquire, Acquire) {\n'
+     '            Ok(_) => {\n'
+     '                let failed = Failed;\n'
+     '                run();',
+     '        run();\n'
+     '        match INIT_STATE.compare_exchange(expected, running_tag, Acquire, Acquire) {\n'
+     '            Ok(_) => {\n'
+     '                let failed = Failed;', 'Initialize', 'dev'),
+    ('core_publish', 'core/src/platform.rs', 'with_platform(detected, self as u8), Release, Relaxed)',
+     'with_platform(detected, self as u8), Relaxed, Relaxed)', 'Initialize', 'dev'),
+    ('core_finish', 'core/src/self_test.rs', 'INIT_STATE.store(2, Release);',
+     'INIT_STATE.store(1, Release);', 'Initialize', 'release'),
 )
 ARM_COMPARE = (
     ('compare_lane', 'core/src/ct.rs', 'ldp {b1}, {t}, [{b}, #16]',
      'ldp {b1}, {t}, [{b}]', 'Compare', 'dev'),
     ('compare_cancel', 'core/src/ct.rs', 'orr {a1}, {a1}, {b0}',
      'eor {a1}, {a1}, {b0}', 'Compare', 'release'),
+    ('core_turn', 'core/src/platform.rs', 'if sme2_sized && matches!(platform,',
+     'if matches!(platform,', 'Platform', 'dev'),
 )
 INTEL_COMPARE = (
     ('compare_lane', 'core/src/ct.rs', 'xor {tmp}, qword ptr [{b} + 24]',
@@ -675,6 +699,18 @@ SERIAL_GOALS = {
     'serial_flags': ('hash_serial_cold x k 0#u8', '= ok h'),
     'compare_cancel': ('load q 16 eq32._proof_3 = load p 24 eq32._proof_4 ^^^ load q 24',
                        'load p 24 ⋯ = load q 24 ⋯'),
+    'core_acquire': ('Machine.startup.read { initial := 0#u16 } core.sync.atomic.Ordering.Relaxed',
+                     '= ok (lo != 0#u8)'),
+    'core_premature': ('if slot hi 0#u8 = 0#u16 then fail Error.panic else ok 0#u8', '= fail Error.panic'),
+    'core_mask': ('U16.wrapping_add (slot hi old &&& 32512#u16)', '= ok (slot hi new)'),
+    'core_owner': ('self_test.ensure_slow_loop (owner pid ||| 1#u64) 0#u64',
+                   '= self_test.ensure_slow_loop (owner pid) 0#u64'),
+    'core_claim': ('let _ ← self_test.run claim complete ok (done ())',
+                   'claim let _ ← self_test.run complete ok (done ())'),
+    'core_publish': ('core.sync.atomic.Ordering.Relaxed core.sync.atomic.Ordering.Relaxed',
+                     '(slot hi (tag p)) core.sync.atomic.Ordering.Release core.sync.atomic.Ordering.Relaxed'),
+    'core_finish': ('Machine.startup.finish { initial := 0#u64 } 1#u64 core.sync.atomic.Ordering.Release',
+                    'complete ok (done ())'),
 }
 SERIAL_CONTEXT = {
     'pool_threshold': 'small : 524288 ≤ ↑n',
@@ -683,13 +719,22 @@ SERIAL_CONTEXT = {
     'tree_start': 'tree.root_children ops k x 0#usize 0#u64 = ok',
     'context_domain': 'run : hash_serial s IV 32#u8 = ok h',
     'serial_flags': 'run : hash_serial_cold x k f = ok h',
+    'core_acquire': 'read : Machine.startup.read { initial := 0#u16 } core.sync.atomic.Ordering.Acquire = ok (slot hi lo)',
+    'core_premature': 'read : Machine.startup.read { initial := 0#u16 } core.sync.atomic.Ordering.Relaxed = ok (slot hi 0#u8)',
+    'core_mask': 'x : UScalar UScalarTy.U16 := slot hi old &&& 65280#u16',
+    'core_finish': 'finish : Machine.startup.finish { initial := 0#u64 } 2#u64 core.sync.atomic.Ordering.Release = complete',
 }
 
 
 def serial_goals(target: str):
-    wrong = 8 if check.locked.arm(target) else 16
-    return SERIAL_GOALS | {'compare_lane': (f'load p 24 eq32._proof_4 = load q {wrong} ',
-                                              'load p 24 ⋯ = load q 24 ⋯')}
+    arm = check.locked.arm(target)
+    wrong = 8 if arm else 16
+    extra = {'compare_lane': (f'load p 24 eq32._proof_4 = load q {wrong} ',
+                              'load p 24 ⋯ = load q 24 ⋯')}
+    if arm:
+        extra['core_turn'] = ('core.sync.atomic.AtomicBoolAlign1U8.load b1 core.sync.atomic.Ordering.Relaxed',
+                              '= ok { platform := p, held := false }')
+    return SERIAL_GOALS | extra
 
 
 def require_serial_goal(name: str, target: str, output: str) -> None:

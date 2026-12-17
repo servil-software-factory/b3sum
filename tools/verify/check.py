@@ -462,6 +462,83 @@ open Aeneas Aeneas.Std Result b3sum_api B3sumVerify
     r.expected_hash.val.map byte = c2spDigest mode x.val ∧
     (∃ z, other.escape_terminal_text sl false = ok z) ∧ last = o)
 
+#check (Launch.first : ∀ (m : actual_api.Machine) (pid : I32) (before now : U8) (claim : Result Unit)
+    (checks : Result (actual_api.Arch × Usize)) (v : U16) (complete : Result Unit),
+    @actual_api.initialize {m with startup := Launch.cold pid before now claim checks v complete} = (do
+      claim
+      let result ← checks
+      if Launch.slot now (actual_api.tag result.1) = v then complete else fail .assertionFailure))
+#check (Launch.too_early : ∀ (m : actual_api.Machine) (hi : U8) (x : S U8),
+    m.startup.read ⟨0#u16⟩ .Relaxed = ok (Launch.slot hi 0#u8) → @actual_api.convenience.hash m x = fail .panic)
+#check (Serial.local_turn : ∀ [actual_api.Machine] (p : actual_api.Arch),
+    actual_api.platform.Sme2Turn.take p false = ok (actual_api.turn p))
+#check (Locked.short_digest : ∀ [m : actual_api.Machine] [pool : pool_api.Replies] (other : B3sumRuntime),
+    Serial.Single m → ∀ (pid : I32) (before now : U8) (checks : Result (actual_api.Arch × Usize)) (seen : U16)
+    (mode : Locked.Mode), Locked.ShortFits mode → ∀ (x : S U8), x.val.length ≤ 1024 →
+    ∀ (w : Usize), pool.width = ok w →
+    ∃ result, Launch.afterInit m pid before now checks seen (fun h => @Locked.run h pool other mode x) =
+      Launch.gate now checks seen (fun _ => ok result) ∧ result.val.map byte = c2spDigest mode x.val)
+#check (Parse.short_quiet : ∀ [parse_api.Decoder] [m : actual_api.Machine] [pool_api.Replies] [FileCalls]
+    [manifest_api.Services] {R : Type} {d : Line.Reader R} {unread : R → List U8},
+    Line.Faithful d unread → Line.Ready d → ∀ start initial r (sl : Str) other,
+    Serial.Single m → ∀ (pid : I32) (before now : U8) (p : actual_api.Arch) (count : Usize)
+    (mode : Locked.Mode), Locked.ShortFits mode → ∀ x : S U8, x.val.length ≤ 1024 →
+    ∀ w : Usize, pool_api.Replies.width = ok w →
+    ∀ a : Args, a.command = .Check true → ∀ o last rest,
+    (∃ next out, Parse.ShortPassed pid before now (ok (p, count)) (Launch.slot now (actual_api.tag p))
+        d start next initial out r sl other mode x a o last ∧ unread next = rest) ↔
+    let xs := Line.frame (unread start)
+    rest = Line.suffix (unread start) ∧ xs.length ≤ 1048576 ∧ xs ≠ [] ∧
+    (∃ line : String, line.toUTF8 = manifest_api.encoded xs ∧ Parse.Form line r) ∧
+    sl.val.map byte = (r.escaped_display.getD r.file_path).toUTF8.data.toList ∧
+    r.expected_hash.val.map byte = c2spDigest mode x.val ∧
+    (∃ z, other.escape_terminal_text sl false = ok z) ∧ last = o)
+
+#check (Escape.short_quiet : ∀ [m : actual_api.Machine] [pool_api.Replies] [FileCalls]
+    [manifest_api.Services] {R : Type} {buf : Line.Reader R} {unread : R → List U8},
+    Line.Faithful buf unread → Line.Ready buf → ∀ start initial r (sl : Str) other,
+    Serial.Single m → ∀ (pid : I32) (before now : U8) (p : actual_api.Arch) (count : Usize)
+    (mode : Locked.Mode), Locked.ShortFits mode → ∀ x : S U8, x.val.length ≤ 1024 →
+    ∀ w : Usize, pool_api.Replies.width = ok w →
+    ∀ a : Args, a.command = .Check true → ∀ o last rest,
+    (∃ next out, Escape.ShortCompared pid before now (ok (p, count)) (Launch.slot now (actual_api.tag p))
+        buf start next initial out r sl other mode x a o last ∧ unread next = rest) ↔
+    let xs := Line.frame (unread start)
+    rest = Line.suffix (unread start) ∧ xs.length ≤ 1048576 ∧ xs ≠ [] ∧
+    (∃ line : String, line.toUTF8 = manifest_api.encoded xs ∧ Escape.Record line r) ∧
+    sl.val.map byte = (r.escaped_display.getD r.file_path).toUTF8.data.toList ∧
+    r.expected_hash.val.map byte = c2spDigest mode x.val ∧
+    (∃ z, other.escape_terminal_text sl false = ok z) ∧ last = o)
+#check (Escape.short_transfer : ∀ [m : actual_api.Machine] [pool_api.Replies] [FileCalls]
+    (sender : B3sumRuntime), Serial.Single m → ∀ (pid : I32) (before now : U8)
+    (p : actual_api.Arch) (count : Usize) (mode : Locked.Mode), Locked.ShortFits mode →
+    ∀ x : S U8, x.val.length ≤ 1024 → ∀ w : Usize, pool_api.Replies.width = ok w →
+    ∀ (a : Args) bsd (s : String) (v : Layout.Name), Parse.valid s → s ≠ "" →
+    a.command = .Hash 32#u64 0#u64 (Escape.format bsd) →
+    @Layout.Visible sender s v → v.escaped = Escape.marker s →
+    v.text.val.map byte = Escape.raw (Escape.text s) →
+    ∀ o : Layout.Buf, o.poisoned = false → o.buf.val.length ≤ 32768 →
+    32768 + Escape.cost bsd s ≤ UScalar.max .Usize →
+    ∃ h, Launch.afterInit m pid before now (ok (p, count)) (Launch.slot now (actual_api.tag p))
+        (fun m' => @Locked.run m' _ sender mode x) = ok h ∧
+      h.val.map byte = c2spDigest mode x.val ∧
+      Delivery.Settles o ((Escape.packet bsd s h).map byte)
+        (Locked.shortPrintRun sender pid before now (ok (p, count)) (Launch.slot now (actual_api.tag p))
+          mode x s a o) ∧
+      ∀ [client : actual_api.Machine] [workers : pool_api.Replies] [FileCalls] [manifest_api.Services]
+        {R : Type} {d : Line.Reader R} {view : R → List U8},
+      Line.Faithful d view → Line.Ready d → ∀ r initial tail, view r = Escape.packet bsd s h ++ tail →
+      ∀ receiver : B3sumRuntime, Serial.Single client →
+      ∀ (pid' : I32) (before' now' : U8) (p' : actual_api.Arch) (count' : Usize) (w' : Usize),
+      workers.width = ok w' →
+      (∀ sl : Str, sl.val.map byte = Escape.raw (Escape.shownText s) →
+        ∃ z, receiver.escape_terminal_text sl false = ok z) →
+      ∀ y : S U8, y.val.length ≤ 1024 → ∀ q : Args, q.command = .Check true →
+      ∀ b, (∃ next out e sl last,
+        Escape.ShortCompared pid' before' now' (ok (p', count')) (Launch.slot now' (actual_api.tag p'))
+          d r next initial out e sl receiver mode y q b last) ↔
+        Escape.cost bsd s ≤ 1048576 ∧ c2spDigest mode x.val = c2spDigest mode y.val)
+
 #check (LineFlow.checked : LineFlow.original.round = LineFlow.factored.round ∧
     LineFlow.factored.round.valid = true)
 #check (Line.limit : manifest_api.check.MAX_CHECK_LINE_BYTES = ok 1048576#usize)
@@ -494,7 +571,8 @@ open Aeneas Aeneas.Std Result b3sum_api B3sumVerify
 
 #check (CoreDigest.equal : ∀ x y : actual_api.Hash,
     actual_api.Hash.Insts.CoreCmpPartialEqHash.eq x y = ok (decide (x = y)))
-#check (Serial.consistent : ∀ p, Serial.Lower (Serial.reference p) ∧ (Serial.reference p).detect = ok p)
+#check (Serial.consistent : ∀ p, Serial.Lower (Serial.reference p) ∧
+    @actual_api.platform.Platform.detect (Serial.reference p) = ok p)
 #check (Serial.hash_with : ∀ [m : actual_api.Machine], Serial.Lower m →
     ∀ (mode : actual_api.Mode) (x : S U8), ∃ h,
       actual_api.convenience.hash_with mode x = ok h ∧ h.val.map byte =

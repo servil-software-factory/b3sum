@@ -21,11 +21,11 @@ CLAIMS = ('ParseFlow.checked', *('B3sumVerify.Parse.' + s for s in (
     'nibble', 'times16', 'combine', 'advance', 'one', 'write', 'walk', 'readback', 'paired', 'field', 'selected',
     'text', 'same', 'reserved', 'width', 'starts', 'separate', 'joined', 'segments', 'mark', 'recovered',
     'endings', 'delimited', 'grammar', 'framed', 'roundtrip', 'plain', 'unambiguous', 'display', 'returned', 'verdict',
-    'quiet')))
+    'quiet', 'short_quiet')))
 
 DEFINITIONS = (
     'ParseFlow.original', 'ParseFlow.factored', certificate.PARSE, *certificate.PARSE_CALLS,
-    'B3sumVerify.Parse.application', certificate.PASSED,
+    'B3sumVerify.Parse.application', certificate.PASSED, 'B3sumVerify.Parse.ShortPassed',
     *('B3sumVerify.Parse.' + s for s in (
         'obscures', 'valid', 'printable', 'names', 'scan', 'Pending', 'put', 'fields', 'trim', 'accepts',
         'hexText', 'lead', 'columns', 'ending', 'wire', 'Form', 'readAs')),

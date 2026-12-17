@@ -36,16 +36,30 @@ theorem manyReference (p : Arch) : Many (reference p) := by
 def Prefetch (_ : Machine) : Prop := True
 theorem prefetchReference (p : Arch) : Prefetch (reference p) := trivial
 
+/-- Successful acquisition can select a *different* platform. -/
+def Acquires (m : Machine) : Prop := Launch.Ready m ∧
+  ∀ p big, ∃ token, platform.Sme2Turn.take p big = ok token
+
+theorem local_turn [Machine] (p : Arch) : platform.Sme2Turn.take p false = ok (turn p) := rfl
+
+theorem takeReference (_ q : Arch) (big : Bool) :
+    ∃ token, platform.Sme2Turn.take q big = ok token := ⟨turn q, rfl⟩
+
 variable [m : Machine]
 
 theorem route (p : Arch) (x : Input) (key : CV) (f : U8) (cold : Bool) :
-    hash_serial_from p x key f cold = Std.bind (m.take p (decide (16384 ≤ x.val.length))) fun token =>
+    hash_serial_from p x key f cold = Std.bind (platform.Sme2Turn.take p (decide (16384 ≤ x.val.length))) fun token =>
       hash_serial_on x key f token.platform := by
   have threshold : x.len ≥ 16384#usize ↔ 16384 ≤ x.val.length := by
     rw [ge_iff_le,UScalar.le_equiv,lit]; rfl
-  simp only [hash_serial_from,wide_threshold,bind_ok,platform.Sme2Turn.take,threshold,platform.Sme2Turn.impl.platform]
+  simp only [hash_serial_from,wide_threshold,bind_ok,threshold,platform.Sme2Turn.impl.platform]
 
 theorem selected (_ : Prefetch m) (p : Arch) (x : Input) (key : CV) (f : U8) (cold : Bool) :
-    hash_serial_from p x key f cold = Std.bind (m.take p (decide (16384 ≤ x.val.length))) fun token =>
+    hash_serial_from p x key f cold = Std.bind (platform.Sme2Turn.take p (decide (16384 ≤ x.val.length))) fun token =>
       hash_serial_on x key f token.platform := route p x key f cold
+
+theorem short_route (p : Arch) (x : Input) (key : CV) (f : U8) (cold : Bool) (le : x.val.length ≤ 1024) :
+    hash_serial_from p x key f cold = hash_serial_on x key f p := by
+  have notWide : ¬(16384 ≤ x.val.length) := by omega
+  rw [route, decide_eq_false notWide, local_turn, bind_ok]; rfl
 end Serial

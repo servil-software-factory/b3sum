@@ -221,6 +221,24 @@ you who supplied it or which file a path names.
   reported write history below. Neither it nor the serial verdict depends
   on `Blake3Contract` or `HostContract`. The more general theorems for
   *both* pool choices still require the relevant library contracts.
+- **Locked-core startup and short inputs (0–1,024 B):** [Publication](core/Publication.lean),
+  [Initialize](core/Initialize.lean) and [Short](core/Short.lean) extract
+  `crate::initialize`, `Platform::detect`, `Platform::record`, `is_initialized`,
+  `self_test::{ensure,ensure_slow,run}` and `Sme2Turn::take` from locked
+  `blake3-servil-core` and check `blake3-servil`'s direct re-export of
+  `initialize`. `Launch.first` observes uncontended `claim → checks → complete`
+  order, exact PID tag, high-byte preservation and atomic orderings;
+  `Launch.reused` proves warm reuse; `Launch.too_early` proves pre-init
+  `hash` panics even with a nonzero high byte; `Serial.local_turn` proves
+  small inputs never touch `SME2_BUSY`. For slices and raw contexts up to
+  1,024 B, `Locked.short_{digest,verdict,quiet,stdout,file_verdict}`,
+  `Parse.short_quiet`, `Escape.short_quiet` and `Escape.short_transfer`
+  start from cold `initialize()` and need **only** `Serial.Single` and a
+  pool-width read (`certificate.py` mechanically forbids `Serial.Lower`,
+  `Prefetch`, `Many`, `Compression` and `Acquires` on all `SHORT_ROOTS`).
+  This models uncontended source call order only; concurrency, lost-race
+  retries, `run_checks`, hardware memory ordering, allocation, compilation
+  and final linkage remain outside the proof.
 
 ## What bytes does a standard hash print?
 
@@ -376,9 +394,9 @@ The proofs cover selected source paths under the contracts below. The
 comparisons test that particular build; they do not verify the compiler,
 the executable or every CLI path.
 
-The default is the host target: **317 claims and 115 planted Rust faults**
-for macOS, **325 claims and 119 planted Rust faults** for Linux (CI includes
-all Linux claims). For cross-checks with a provisioned Rust std target, use
+The default is the host target: **354 claims and 123 planted Rust faults**
+for macOS Arm64, **362 claims and 126 planted Rust faults** for Linux x86-64
+(127 on Linux Arm64; CI includes all Linux x86-64 claims and controls). For cross-checks with a provisioned Rust std target, use
 `--target x86_64-unknown-linux-gnu`, for example. On cross-target builds
 Charon passes `-Zno-link` to rustc for this binary crate: we check the
 source, not a linked executable.
@@ -476,11 +494,28 @@ pre-generated Lean function bodies. Match the four application boundaries
 by Rust path, source file, declaration line and opacity against **fresh**
 core and pool extractions. The parser also checks the locked `OUT_LEN`
 and `From<[u8; 32]>` call sites against their extracted definitions.
-The adapter adds service parameters and qualifies
-shadowed `platform` and `domain` paths with an exact inverse. Account for
-11 checked versus wrapping operations and Arm's extra dev-only prefetch
-check. The two extra slices use unmodified LLBC.
+The adapter adds service parameters, qualifies shadowed `platform` and
+`domain` paths, checks the single `transmute` site inside `Platform::detect`
+and converts only the release PID shift count cast with an exact inverse.
+Account for 13 checked versus wrapping operations and Arm's extra dev-only
+prefetch check. It also verifies that `blake3-servil`'s authenticated crate
+re-exports `blake3_servil_core::initialize` directly. The two extra slices
+use unmodified LLBC.
 
+- [Publication](core/Publication.lean) and [Initialize](core/Initialize.lean)
+  check the locked core's uncontended `initialize()` on both x86-64 (tags
+  3–5) and Arm64 (tags 6–7): acquire/relaxed loads, high-byte preservation,
+  PID owner tag, claim-before-self-test order (`claim → checks → complete`),
+  release publication, completion store, pre-initialization panic even with
+  a nonzero high byte, and re-entry. [Short](core/Short.lean) and
+  `Serial.local_turn` prove short inputs (0–1,024 B per slice and raw
+  context) bypass turn atomics, prefetch, parent compression and all batch
+  workers. `Locked.short_{digest,stdout,verdict,quiet,file_verdict}` and
+  `Parse.short_quiet` start from cold `initialize()` and depend only on
+  `Single` and a pool-width read (`certificate.py` forbids `Serial.Lower`,
+  `Prefetch`, `Many`, `Compression` and `Acquires` in these proofs).
+  `run_checks`, concurrent races, hardware memory ordering, and the single-chunk
+  worker itself remain external.
 - [Modes](core/Modes.lean) proves `convenience::hash_with`, including
   first-stage context hashing and the actual little-endian key load. The
   [serial proof](core/Serial.lean) follows the 16 KiB turn request and
