@@ -30,6 +30,15 @@ REQUIRED_PROVENANCE = ("b3sum_version", "b3sum_commit", "blake3_servil_version",
 SEMVER_RE = re.compile(r"(\d+\.\d+\.\d+)")
 
 
+SOURCE_REPO_URL = "https://github.com/servil-software-factory/b3sum"
+REPRO_BENCH_URL = "https://github.com/servil-software-factory/bench-hashes"
+DATA_REL_PATH = "docs/images/b3sum-epyc-1000-files.json"
+
+
+def _xml_comment_safe(text: str) -> str:
+    return text.replace("--", "- -")
+
+
 def render_svg(data: dict) -> str:
     prov = data.get("provenance")
     if not isinstance(prov, dict):
@@ -44,9 +53,23 @@ def render_svg(data: dict) -> str:
     def x_pos(v: float) -> float:
         return x0 + (math.log10(v) - lo) / (hi - lo) * (x1 - x0)
 
+    comment_lines = [
+        "<!-- ssf-provenance:",
+        f"  source: {SOURCE_REPO_URL}",
+        f"  data: {SOURCE_REPO_URL}/blob/main/{DATA_REL_PATH}",
+        f"  b3sum_version: {_xml_comment_safe(prov['b3sum_version'])}",
+        f"  b3sum_commit: {_xml_comment_safe(prov['b3sum_commit'])}",
+        f"  blake3_servil_version: {_xml_comment_safe(prov['blake3_servil_version'])}",
+        f"  machine: {_xml_comment_safe(prov['machine'])}",
+        f"  methodology: {_xml_comment_safe(prov['methodology'])}",
+        f"  date: {_xml_comment_safe(prov['date'])}",
+        f"  reproduce: {REPRO_BENCH_URL} (bench-hashes b3sum) & python3 tools/readme_chart.py {DATA_REL_PATH}",
+        "-->",
+    ]
     out = [
-        '<svg xmlns="http://www.w3.org/2000/svg" width="720" height="336" viewBox="0 0 720 336" font-family="-apple-system, BlinkMacSystemFont, \'Segoe UI\', Helvetica, Arial, sans-serif">',
-        '<rect width="720" height="336" fill="#ffffff"/>',
+        '<svg xmlns="http://www.w3.org/2000/svg" width="720" height="352" viewBox="0 0 720 352" font-family="-apple-system, BlinkMacSystemFont, \'Segoe UI\', Helvetica, Arial, sans-serif">',
+        *comment_lines,
+        '<rect width="720" height="352" fill="#ffffff"/>',
         '<text x="190" y="30" font-size="17" font-weight="600" fill="#111827">Hashing a tree of 1000 files (1 MiB each)</text>',
         '<text x="190" y="52" font-size="13" fill="#4b5563">GB/s, log scale, faster &#8594;</text>',
     ]
@@ -63,11 +86,13 @@ def render_svg(data: dict) -> str:
     for tick in (0.5, 1, 2, 5, 10, 20, 50, 100):
         out.append(f'<text x="{x_pos(tick):.1f}" y="{y + 6}" font-size="10" fill="#6b7280" text-anchor="middle">{tick:g}</text>')
 
-    footer = (
+    footer_1 = (
         f"b3sum {prov['b3sum_version']} ({prov['b3sum_commit']}, blake3-servil {prov['blake3_servil_version']}), "
         f"{prov['machine']}, {prov['methodology']}, {prov['date']}."
     )
-    out.append(f'<text x="20" y="318" font-size="10.5" fill="#6b7280">{html.escape(footer)}</text>')
+    footer_2 = f"Source & reproduce: github.com/servil-software-factory/b3sum ({DATA_REL_PATH}) · github.com/servil-software-factory/bench-hashes"
+    out.append(f'<text x="20" y="318" font-size="10.5" fill="#6b7280">{html.escape(footer_1)}</text>')
+    out.append(f'<text x="20" y="335" font-size="10" fill="#6b7280">{html.escape(footer_2)}</text>')
     out.append("</svg>")
     return "\n".join(out) + "\n"
 
@@ -141,7 +166,11 @@ def run_self_test() -> int:
         sp = root / "chart.svg"
         cp = root / "Cargo.toml"
         jp.write_text(json.dumps(sample, indent=2) + "\n", encoding="utf-8")
-        sp.write_text(render_svg(sample), encoding="utf-8")
+        rendered = render_svg(sample)
+        assert "<!-- ssf-provenance:" in rendered
+        assert "github.com/servil-software-factory/b3sum" in rendered
+        assert "github.com/servil-software-factory/bench-hashes" in rendered
+        sp.write_text(rendered, encoding="utf-8")
         cp.write_text(
             '[package]\nversion = "0.17.0+dev"\n[dependencies]\nblake3 = { version = "=0.18.0", package = "blake3-servil" }\n',
             encoding="utf-8",

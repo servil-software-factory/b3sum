@@ -1,5 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="720" height="336" viewBox="0 0 720 336" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
-<rect width="720" height="336" fill="#ffffff"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="352" viewBox="0 0 720 352" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<!-- ssf-provenance:
+  source: https://github.com/servil-software-factory/b3sum
+  data: https://github.com/servil-software-factory/b3sum/blob/main/docs/images/b3sum-epyc-1000-files.json
+  b3sum_version: 0.17.0
+  b3sum_commit: ec6c57d
+  blake3_servil_version: 0.20.0
+  machine: AMD EPYC 9255
+  methodology: tmpfs warm cache, median of 15 interleaved rounds
+  date: 2026-12-13
+  reproduce: https://github.com/servil-software-factory/bench-hashes (bench-hashes b3sum) & python3 tools/readme_chart.py docs/images/b3sum-epyc-1000-files.json
+-->
+<rect width="720" height="352" fill="#ffffff"/>
 <text x="190" y="30" font-size="17" font-weight="600" fill="#111827">Hashing a tree of 1000 files (1 MiB each)</text>
 <text x="190" y="52" font-size="13" fill="#4b5563">GB/s, log scale, faster &#8594;</text>
 <text x="180" y="104" font-size="13" fill="#111827" text-anchor="end" font-weight="600">b3sums (all cores)</text>
@@ -26,4 +37,5 @@
 <text x="581.1" y="310" font-size="10" fill="#6b7280" text-anchor="middle">50</text>
 <text x="640.0" y="310" font-size="10" fill="#6b7280" text-anchor="middle">100</text>
 <text x="20" y="318" font-size="10.5" fill="#6b7280">b3sum 0.17.0 (ec6c57d, blake3-servil 0.20.0), AMD EPYC 9255, tmpfs warm cache, median of 15 interleaved rounds, 2026-12-13.</text>
+<text x="20" y="335" font-size="10" fill="#6b7280">Source &amp; reproduce: github.com/servil-software-factory/b3sum (docs/images/b3sum-epyc-1000-files.json) · github.com/servil-software-factory/bench-hashes</text>
 </svg>
