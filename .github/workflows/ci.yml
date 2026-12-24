@@ -13,23 +13,9 @@ on:
 
 jobs:
   supply_chain:
-    name: dependency policy (cargo-deny + cargo-vet)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-      - name: Install Rust toolchain
-        run: |
-          TOOLCHAIN=$(sed -n 's/^rustc //p' tools/b3sum-release.toolchain)
-          rustup toolchain install "$TOOLCHAIN" --profile minimal
-          rustup default "$TOOLCHAIN"
-      - name: Install hash-verified cargo-deny and cargo-vet
-        run: sh tools/ci-tools.sh cargo-deny cargo-vet
-      - name: Check path allowlist, cargo-deny, cargo-vet, and planted-fault controls
-        run: |
-          python3 tools/test_dependency_policy.py
-          python3 tools/dependency_policy.py
-          python3 tools/dependency_policy.py controls
+    uses: servil-software-factory/.github/.github/workflows/dependency-policy.yml@06500e53f5a8551b08ea6438ddd9fc15439ac1fa
+    with:
+      run-controls: true
 
   test:
     name: b3sum ${{ matrix.target.name }}
