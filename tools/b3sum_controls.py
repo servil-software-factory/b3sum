@@ -70,6 +70,27 @@ CONTROLS = [
         "test_output_error_is_failure",
     ),
     (
+        "single-thread io_uring+O_DIRECT checks EOF growth past len",
+        "src/direct.rs",
+        "    if let Some(fail) = failure {\n        return Err(fail);\n    }\n    probe_eof(opened, len)",
+        "    if let Some(fail) = failure {\n        return Err(fail);\n    }\n    Ok(())",
+        "direct::test::hash_uring_1t_matches_reference_and_handles_faults",
+    ),
+    (
+        "single-thread io_uring+O_DIRECT retries EINTR CQEs",
+        "src/direct.rs",
+        "                if res == -libc::EINTR {\n                    if failure.is_none() {\n                        submit_slot(&mut ring, &mut pieces, &mut slot_piece, &in_flight, slot, piece_idx);\n                    }\n                    continue;\n                }",
+        "                if false && res == -libc::EINTR {\n                    continue;\n                }",
+        "direct::test::hash_uring_1t_matches_reference_and_handles_faults",
+    ),
+    (
+        "single-thread io_uring+O_DIRECT preserves higher-priority EIO during CQE drain",
+        "src/direct.rs",
+        "                if res < 0 {\n                    let errno = -res;\n                    if matches!(errno, libc::EINVAL | libc::EOPNOTSUPP) {\n                        record_failure(&mut failure, Failure::Unavailable);\n                    } else {\n                        record_failure(&mut failure, Failure::Err(std::io::Error::from_raw_os_error(errno)));\n                    }\n                    continue;\n                }",
+        "                if failure.is_some() {\n                    continue;\n                }\n                if res < 0 {\n                    let errno = -res;\n                    if matches!(errno, libc::EINVAL | libc::EOPNOTSUPP) {\n                        record_failure(&mut failure, Failure::Unavailable);\n                    } else {\n                        record_failure(&mut failure, Failure::Err(std::io::Error::from_raw_os_error(errno)));\n                    }\n                    continue;\n                }",
+        "direct::test::hash_uring_1t_matches_reference_and_handles_faults",
+    ),
+    (
         "a direct read reads once more for the file's end (#424)",
         "src/direct.rs",
         "    match unsafe { crate::file_end::pread_retry(opened.as_raw_fd(), &raw mut byte, 1, len as u64) } {\n        Ok(0) => Ok(()),\n        Ok(_) => Err(Failure::Changed),\n        Err(e) => Err(Failure::Err(e)),\n    }",

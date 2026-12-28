@@ -538,6 +538,18 @@ pub(crate) fn hash_open_file_with_meta(args: &Args, mut file: File, fd_meta: fil
                 if size < POOL_START_LEN as u64 {
                     return Ok(file_end::hash_small_sequential(args.mode, &mut file, (len + 1).min(SMALL_MEM_CAP + 1))?);
                 }
+                if direct::is_for(&file, size) {
+                    match direct::hash_uring_1t(args.mode, &file, len) {
+                        Ok(h) => return Ok(HashRead { hash: h, bytes_hashed: len as u64, cursor_moved: false }),
+                        Err(f) => {
+                            if f.changed()? {
+                                let mut hasher = args.base_hasher.clone();
+                                let bytes_hashed = update_from_counted(&mut hasher, file)?;
+                                return Ok(HashRead { hash: hasher.finalize(), bytes_hashed, cursor_moved: true });
+                            }
+                        }
+                    }
+                }
                 if let Some(res) = linux_pipe::hash_single_cold_large_file_1t(args, &file, size) {
                     let (hash, bytes_hashed) = res?;
                     return Ok(HashRead { hash, bytes_hashed, cursor_moved: false });
