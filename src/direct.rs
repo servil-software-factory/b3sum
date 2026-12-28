@@ -9,7 +9,7 @@
 //! file afterwards: a large set of files hashed once is the common case,
 //! and is too large to cache (Zooko, November 14, 2026).
 
-use blake3::throughput::{Cv, TreeHasher, level_of};
+use blake3::throughput::{Cv, LastCv, TreeHasher, level_of};
 
 /// A cold file is read in pieces of this many bytes, each by one direct
 /// read: 128 groups, so a piece starts on a group and its groups'
@@ -42,10 +42,43 @@ impl Piece {
     }
 }
 
+/// Maximum 2 MiB aligned `O_DIRECT` buffers kept in flight by single-thread
+/// `io_uring` direct reads (`<= 8` pieces use up to `URING_SLOTS_SMALL` to
+/// avoid first-touch page faults on 4–16 MiB files; larger files grow lazily
+/// up to `URING_SLOTS` to keep NVMe RAID queues saturated).
+const URING_SLOTS_SMALL: usize = 4;
+const URING_SLOTS: usize = 8;
+const URING_ENTRIES: u32 = 32;
+
+/// Crash-only unwind guard for `read_uring_1t`: declared after the ring and
+/// buffer borrow so any unwind in test builds aborts immediately (zero
+/// fail-stop I/O) before buffers with in-flight kernel DMA can be released.
+struct AbortIfInFlight<'a>(&'a core::cell::Cell<usize>);
+
+impl Drop for AbortIfInFlight<'_> {
+    fn drop(&mut self) {
+        if self.0.get() != 0 {
+            std::process::abort();
+        }
+    }
+}
+
 std::thread_local! {
+    /// Reusable aligned direct-read buffers for single-thread `io_uring` direct
+    /// reads, grown lazily up to `URING_SLOTS` (`16 MiB`) and reused across
+    /// files in multi-file runs (`16 x 64 MiB`).
+    static URING_PIECES: std::cell::RefCell<Vec<Piece>> = const { std::cell::RefCell::new(Vec::new()) };
     /// How many files this thread has set out to hash directly.
     #[cfg(test)]
     pub(crate) static HASHED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    /// How many files this thread has hashed via single-thread `io_uring` + `O_DIRECT`.
+    #[cfg(test)]
+    pub(crate) static URING_DIRECT_HASHED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    /// Test seam: when true, `read_uring_1t` rewrites the first reaped CQE to
+    /// `-EINVAL` (`Failure::Unavailable`) and the second to `-EIO` (`Failure::Err`)
+    /// so tests deterministically verify priority escalation during CQE drain.
+    #[cfg(test)]
+    static INJECT_URING_ESCALATE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     /// The tests' seam: set, this thread takes every file for cold (a
     /// file just written is in the cache).
     #[cfg(test)]
@@ -124,6 +157,48 @@ pub(crate) static INJECT_EIO_PIECE: std::sync::atomic::AtomicUsize = std::sync::
 #[cfg(test)]
 pub(crate) static INJECT_EIO_RECORDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Open an independent `O_DIRECT` file description for `opened` via
+/// `/proc/self/fd/<N>` and verify `fstat` inode identity before returning it.
+fn open_direct_fd(opened: &std::fs::File) -> Result<std::fs::File, Failure> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let Ok(orig_meta) = crate::file_end::fstat_fd(opened.as_raw_fd()) else {
+        return Err(Failure::Unavailable);
+    };
+    if !orig_meta.is_file() {
+        return Err(Failure::Unavailable);
+    }
+    let direct = format!("/proc/self/fd/{}", opened.as_raw_fd());
+    let Ok(file) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(direct) else {
+        return Err(Failure::Unavailable);
+    };
+    let Ok(direct_meta) = crate::file_end::fstat_fd(file.as_raw_fd()) else {
+        return Err(Failure::Unavailable);
+    };
+    if !direct_meta.is_file() || direct_meta.id != orig_meta.id {
+        return Err(Failure::Unavailable);
+    }
+    Ok(file)
+}
+
+/// Confirm the file did not grow past `len` after all `O_DIRECT` pieces were read.
+fn probe_eof(opened: &std::fs::File, len: usize) -> Result<(), Failure> {
+    use std::os::fd::AsRawFd;
+    #[cfg(test)]
+    BEFORE_EOF_PROBE.with(|slot| {
+        if let Some(mut f) = slot.borrow_mut().take() {
+            f();
+        }
+    });
+    let mut byte = 0u8;
+    // Sound: `&raw mut byte` points to one exclusively writable byte.
+    match unsafe { crate::file_end::pread_retry(opened.as_raw_fd(), &raw mut byte, 1, len as u64) } {
+        Ok(0) => Ok(()),
+        Ok(_) => Err(Failure::Changed),
+        Err(e) => Err(Failure::Err(e)),
+    }
+}
+
 /// Read `file` directly, PIECE bytes at a time, across `threads` threads
 /// (this one using `mine`, the rest owning a piece each). For each piece
 /// `i`, calls `each` with the piece's bytes and its `per` slots of `outs`.
@@ -140,35 +215,13 @@ pub(crate) fn read<T: Send>(
     each: impl Fn(usize, &[u8], &mut [T]) + Sync,
 ) -> Result<(), Failure> {
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
     assert!(per > 0, "direct::read requires at least one output slot per piece");
     let expected_pieces = len.div_ceil(PIECE);
     assert!(expected_pieces > 0, "direct::read requires a non-empty length");
     assert_eq!(outs.chunks_mut(per).len(), expected_pieces, "direct::read output slice must cover every piece");
     let opened = file;
-    let Ok(orig_meta) = crate::file_end::fstat_fd(opened.as_raw_fd()) else {
-        return Err(Failure::Unavailable);
-    };
-    if !orig_meta.is_file() {
-        return Err(Failure::Unavailable);
-    }
-    // Open a new description of this very file, with independent flags and
-    // offset. Reopening its old pathname could hash a different file after
-    // a rename; changing flags on a dup would change the caller's too.
-    // Without genuine procfs (or if `/proc/self/fd/N` in a custom namespace
-    // resolves to a different inode), verify `fstat` identity and decline
-    // direct I/O on any mismatch.
-    let direct = format!("/proc/self/fd/{}", file.as_raw_fd());
-    let Ok(file) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(direct) else {
-        return Err(Failure::Unavailable);
-    };
-    let Ok(direct_meta) = crate::file_end::fstat_fd(file.as_raw_fd()) else {
-        return Err(Failure::Unavailable);
-    };
-    if !direct_meta.is_file() || direct_meta.id != orig_meta.id {
-        return Err(Failure::Unavailable);
-    }
-    let threads = threads.min(len.div_ceil(PIECE)).max(1);
+    let file = open_direct_fd(opened)?;
+    let threads = threads.min(expected_pieces).max(1);
     struct Shared<'a, T> {
         pieces: core::iter::Enumerate<core::slice::ChunksMut<'a, T>>,
         failure: Option<Failure>,
@@ -235,28 +288,157 @@ pub(crate) fn read<T: Send>(
     if let Some(fail) = shared.into_inner().unwrap().failure {
         return Err(fail);
     }
-    #[cfg(test)]
-    BEFORE_EOF_PROBE.with(|slot| {
-        if let Some(mut f) = slot.borrow_mut().take() {
-            f();
+    probe_eof(opened, len)
+}
+
+/// Read `file` directly on a single thread via `io_uring` + `O_DIRECT`, keeping
+/// up to `URING_SLOTS_SMALL` (`4`, for files `<= 16 MiB`) or `URING_SLOTS` (`8`,
+/// for larger files) aligned `2 MiB` reads in flight so NVMe DMA overlaps
+/// single-core hashing with zero page-cache copy and zero extra threads.
+/// Returns `Err(Failure::Unavailable)` if either `O_DIRECT` or `io_uring` is
+/// unavailable, `Err(Failure::Changed)` on truncation/growth, and
+/// `Err(Failure::Err)` on real I/O errors.
+fn read_uring_1t<T>(opened: &std::fs::File, len: usize, outs: &mut [T], per: usize, mut each: impl FnMut(usize, &[u8], &mut [T])) -> Result<(), Failure> {
+    use std::os::fd::AsRawFd;
+    assert!(per > 0, "direct::read_uring_1t requires at least one output slot per piece");
+    let expected_pieces = len.div_ceil(PIECE);
+    assert!(expected_pieces > 0, "direct::read_uring_1t requires a non-empty length");
+    assert_eq!(outs.chunks_mut(per).len(), expected_pieces, "direct::read_uring_1t output slice must cover every piece");
+
+    let file = open_direct_fd(opened)?;
+    let Ok(mut ring) = crate::uring::Uring::acquire(URING_ENTRIES) else {
+        return Err(Failure::Unavailable);
+    };
+    let fd = file.as_raw_fd();
+    let max_slots = if expected_pieces <= 8 { URING_SLOTS_SMALL } else { URING_SLOTS };
+    let depth = max_slots.min(expected_pieces);
+    let mut failure: Option<Failure> = None;
+    let record_failure = |failure: &mut Option<Failure>, fail: Failure| {
+        if failure.as_ref().is_none_or(|cur| fail.priority() > cur.priority()) {
+            *failure = Some(fail);
+        }
+    };
+
+    URING_PIECES.with(|cell| {
+        let mut pieces = cell.borrow_mut();
+        while pieces.len() < depth {
+            pieces.push(Piece::new());
+        }
+        let in_flight = core::cell::Cell::new(0usize);
+        // Declared after `pieces` borrow and `ring` so any unexpected unwind in
+        // test builds aborts immediately before buffers with active DMA drop.
+        let _unwind_guard = AbortIfInFlight(&in_flight);
+        let mut slot_piece = [0usize; URING_SLOTS];
+        let mut next_piece = 0usize;
+
+        let submit_slot = |ring: &mut crate::uring::Uring,
+                           pieces: &mut [Piece],
+                           slot_piece: &mut [usize; URING_SLOTS],
+                           in_flight: &core::cell::Cell<usize>,
+                           slot: usize,
+                           piece_idx: usize| {
+            slot_piece[slot] = piece_idx;
+            // Sound: `pieces[slot]` is 4096-byte aligned, exclusively owned for
+            // `PIECE` bytes until its CQE is reaped, and `_unwind_guard` aborts
+            // before `pieces` drops if anything unwinds while `in_flight > 0`.
+            let ok = unsafe { ring.push_read(fd, pieces[slot].as_mut_ptr(), PIECE, (piece_idx * PIECE) as u64, slot as u64) };
+            assert!(ok, "io_uring SQ has capacity for every URING_SLOTS read");
+            in_flight.set(in_flight.get() + 1);
+        };
+
+        for slot in 0..depth {
+            submit_slot(&mut ring, &mut pieces, &mut slot_piece, &in_flight, slot, next_piece);
+            next_piece += 1;
+        }
+
+        #[cfg(test)]
+        let mut reaped = 0usize;
+        while in_flight.get() > 0 {
+            ring.submit_and_wait(1);
+            while let Some(cqe) = ring.pop_cqe() {
+                let slot = usize::try_from(cqe.user_data).expect("slot fits usize");
+                assert!(slot < depth, "CQE user_data must identify an active direct slot");
+                in_flight.set(in_flight.get() - 1);
+                let piece_idx = slot_piece[slot];
+
+                #[cfg(test)]
+                let res = {
+                    reaped += 1;
+                    if INJECT_URING_ESCALATE.with(|f| f.get()) {
+                        match reaped {
+                            1 => -libc::EINVAL,
+                            2 => -libc::EIO,
+                            _ => cqe.res,
+                        }
+                    } else {
+                        cqe.res
+                    }
+                };
+                #[cfg(not(test))]
+                let res = cqe.res;
+
+                if res == -libc::EINTR {
+                    if failure.is_none() {
+                        submit_slot(&mut ring, &mut pieces, &mut slot_piece, &in_flight, slot, piece_idx);
+                    }
+                    continue;
+                }
+                if res < 0 {
+                    let errno = -res;
+                    if matches!(errno, libc::EINVAL | libc::EOPNOTSUPP) {
+                        record_failure(&mut failure, Failure::Unavailable);
+                    } else {
+                        record_failure(&mut failure, Failure::Err(std::io::Error::from_raw_os_error(errno)));
+                    }
+                    continue;
+                }
+                let got = usize::try_from(res).expect("non-negative CQE res fits usize");
+                let want = PIECE.min(len - piece_idx * PIECE);
+                if got != want {
+                    record_failure(&mut failure, Failure::Changed);
+                    continue;
+                }
+                if failure.is_some() {
+                    continue;
+                }
+                // Sound: the kernel completed `want` bytes into `pieces[slot]`
+                // and no read is currently in flight on `slot`.
+                let bytes = unsafe { core::slice::from_raw_parts(pieces[slot].as_mut_ptr(), want) };
+                each(piece_idx, bytes, &mut outs[piece_idx * per..(piece_idx + 1) * per]);
+                if next_piece < expected_pieces {
+                    submit_slot(&mut ring, &mut pieces, &mut slot_piece, &in_flight, slot, next_piece);
+                    next_piece += 1;
+                    // Kick the new DMA read immediately before hashing the next
+                    // already-completed CQE so NVMe stays saturated.
+                    ring.submit_and_wait(0);
+                }
+            }
         }
     });
-    // The reads above found `len` bytes; one read more says there are no
-    // others. A last piece that is whole was asked for no byte more than
-    // it has, so its read does not say the file ends there (BLAKE3 #424:
-    // a file that had grown past a multiple of PIECE gave the hash of its
-    // first `len` bytes, with no sign of the rest). A last piece that is
-    // short was one read that stopped, and a read may stop before a
-    // file's end. The read is of one byte at `len`, of the file as the
-    // caller opened it: a direct read starts on a block, and `len` need
-    // not.
-    let mut byte = 0u8;
-    // Sound: `&raw mut byte` points to one exclusively writable byte.
-    match unsafe { crate::file_end::pread_retry(opened.as_raw_fd(), &raw mut byte, 1, len as u64) } {
-        Ok(0) => Ok(()),
-        Ok(_) => Err(Failure::Changed),
-        Err(e) => Err(Failure::Err(e)),
+
+    ring.release();
+    if let Some(fail) = failure {
+        return Err(fail);
     }
+    probe_eof(opened, len)
+}
+
+fn reduce_piece_cvs(tree: &TreeHasher, mut cvs: Vec<Cv>, mut last: LastCv, len: usize) -> Result<blake3::Hash, Failure> {
+    let mut next = Vec::new();
+    if next.try_reserve_exact(cvs.len() / 2).is_err() {
+        return Err(Failure::Unavailable);
+    }
+    next.resize(cvs.len() / 2, Cv::unset());
+    while cvs.len() > 1 {
+        let pairs = cvs.len() / 2;
+        tree.parent_cvs(&cvs[..2 * pairs], &mut next[..pairs]);
+        if cvs.len() % 2 == 1 {
+            last = tree.last_parent_cv(&cvs[2 * pairs], &last);
+        }
+        cvs.truncate(pairs);
+        cvs.copy_from_slice(&next[..pairs]);
+    }
+    Ok(tree.root_hash(&cvs[0], &last, len as u64))
 }
 
 /// The hash of the open `file`, of `len` bytes (`len > PIECE`, two pieces or
@@ -267,14 +449,9 @@ pub(crate) fn hash(mode: blake3::Mode, file: &std::fs::File, len: usize, threads
     assert!(len > PIECE, "two pieces or more");
     #[cfg(test)]
     HASHED.with(|h| h.set(h.get() + 1));
-    // Checked when this compiles: a piece is a whole subtree's size.
     const LEVEL: u32 = level_of(PIECE as u64);
     let tree = TreeHasher::new(mode);
     let pieces = len.div_ceil(PIECE);
-    // A slot a piece, as `read` shares them out. The last piece is the
-    // message's last subtree, a value of its own kind: its slot stays unset.
-    // Use fallible reservation so a huge sparse/virtual size hint falls back
-    // to streaming instead of aborting on OOM.
     let mut cvs = Vec::new();
     if cvs.try_reserve_exact(pieces).is_err() {
         return Err(Failure::Unavailable);
@@ -291,25 +468,36 @@ pub(crate) fn hash(mode: blake3::Mode, file: &std::fs::File, len: usize, threads
             }
         })?;
     }
-    let mut last = last.into_inner().expect("the last piece was read");
+    let last = last.into_inner().expect("the last piece was read");
     cvs.truncate(pieces - 1);
-    // A layer's whole values pair up. An odd one out is the last
-    // subtree's left sibling.
-    let mut next = Vec::new();
-    if next.try_reserve_exact(cvs.len() / 2).is_err() {
+    reduce_piece_cvs(&tree, cvs, last, len)
+}
+
+/// Single-thread `io_uring` + `O_DIRECT` hash of `file` (`len > PIECE`),
+/// spawning zero threads and never touching the global hash pool.
+pub(crate) fn hash_uring_1t(mode: blake3::Mode, file: &std::fs::File, len: usize) -> Result<blake3::Hash, Failure> {
+    assert!(len > PIECE, "two pieces or more");
+    const LEVEL: u32 = level_of(PIECE as u64);
+    let tree = TreeHasher::new(mode).on_this_core();
+    let pieces = len.div_ceil(PIECE);
+    let mut cvs = Vec::new();
+    if cvs.try_reserve_exact(pieces).is_err() {
         return Err(Failure::Unavailable);
     }
-    next.resize(cvs.len() / 2, Cv::unset());
-    while cvs.len() > 1 {
-        let pairs = cvs.len() / 2;
-        tree.parent_cvs(&cvs[..2 * pairs], &mut next[..pairs]);
-        if cvs.len() % 2 == 1 {
-            last = tree.last_parent_cv(&cvs[2 * pairs], &last);
+    cvs.resize(pieces, Cv::unset());
+    let mut last: Option<LastCv> = None;
+    read_uring_1t(file, len, &mut cvs, 1, |i, bytes, cv| {
+        if i + 1 == pieces {
+            assert!(last.replace(tree.last_cv((i << LEVEL) as u64, bytes)).is_none(), "last piece hashed once");
+        } else {
+            cv[0] = tree.subtree_cv(LEVEL, i as u64, bytes);
         }
-        cvs.truncate(pairs);
-        cvs.copy_from_slice(&next[..pairs]);
-    }
-    Ok(tree.root_hash(&cvs[0], &last, len as u64))
+    })?;
+    #[cfg(test)]
+    URING_DIRECT_HASHED.with(|h| h.set(h.get() + 1));
+    let last = last.expect("the last piece was read");
+    cvs.truncate(pieces - 1);
+    reduce_piece_cvs(&tree, cvs, last, len)
 }
 
 #[cfg(test)]
@@ -416,5 +604,105 @@ mod test {
             assert_eq!(HASHED.with(|h| h.get()), direct, "len={len}");
         }
         crate::linux_pipe::set_force_miss(false);
+    }
+
+    /// Single-thread `io_uring` + `O_DIRECT` hashes boundary lengths in plain
+    /// and keyed modes, retries `EINTR` CQEs, detects truncation/growth via
+    /// `Failure::Changed`, and reports `Failure::Unavailable` when `io_uring`
+    /// is refused.
+    #[test]
+    fn hash_uring_1t_matches_reference_and_handles_faults() {
+        use std::sync::atomic::Ordering;
+        blake3::initialize();
+        let dir = crate::tempfile::tempdir().unwrap();
+        // Allocate > URING_SLOTS pieces with distinct 2 MiB piece contents (mixing
+        // `i >> 21` breaks the 512 KiB period) so slot recycling and piece indexing
+        // are genuinely verified on real O_DIRECT + io_uring completions.
+        let all: Vec<u8> = (0..10 * PIECE + 12345).map(|i: usize| (i.wrapping_mul(43) ^ (i >> 11) ^ (i >> 21)) as u8).collect();
+        assert_ne!(&all[..PIECE], &all[8 * PIECE..9 * PIECE], "recycled slot pieces must have distinct bytes");
+        let probe = dir.path().join("probe");
+        std::fs::write(&probe, &all[..4096]).unwrap();
+        if std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(&probe).is_err() {
+            eprintln!("no direct reads in {}", dir.path().display());
+            return;
+        }
+        if crate::uring::Uring::acquire(URING_ENTRIES).map(|r| r.release()).is_err() {
+            eprintln!("no io_uring here");
+            return;
+        }
+        let key = [0x44u8; 32];
+        for len in [PIECE + 1, 2 * PIECE, 2 * PIECE + 1, 5 * PIECE + 4096, all.len()] {
+            let path = dir.path().join(format!("u1t-{len}"));
+            std::fs::write(&path, &all[..len]).unwrap();
+            let file = std::fs::File::open(&path).unwrap();
+            for mode in [blake3::Mode::Plain, blake3::Mode::Keyed(&key)] {
+                let want = blake3::convenience::hash_with(mode, &all[..len]);
+                assert!(matches!(hash_uring_1t(mode, &file, len), Ok(h) if h == want), "len={len}");
+                for wrong in [len + 1, len - 1, len + PIECE, len - PIECE] {
+                    if wrong == len || wrong <= PIECE {
+                        continue;
+                    }
+                    assert!(matches!(hash_uring_1t(mode, &file, wrong), Err(Failure::Changed)), "len={len} wrong={wrong}");
+                }
+            }
+        }
+        // EINTR CQE retry on > URING_SLOTS pieces produces bit-exact hash.
+        let path = dir.path().join(format!("u1t-{}", all.len()));
+        let file = std::fs::File::open(&path).unwrap();
+        let want = blake3::convenience::hash(&all);
+        crate::uring::SPOILED.store(0, Ordering::Relaxed);
+        crate::uring::SPOIL.store(2, Ordering::Relaxed);
+        let got = hash_uring_1t(blake3::Mode::Plain, &file, all.len());
+        crate::uring::SPOIL.store(0, Ordering::Relaxed);
+        assert!(matches!(got, Ok(h) if h == want));
+        assert!(crate::uring::SPOILED.load(Ordering::Relaxed) > 0, "expected spoiled EINTR CQEs");
+
+        // Refused io_uring returns Failure::Unavailable cleanly.
+        crate::uring::REFUSED.store(true, Ordering::Relaxed);
+        let refused = hash_uring_1t(blake3::Mode::Plain, &file, all.len());
+        crate::uring::REFUSED.store(false, Ordering::Relaxed);
+        assert!(matches!(refused, Err(Failure::Unavailable)));
+
+        // A later in-flight EIO during drain must override an earlier lower-priority
+        // Failure::Unavailable instead of being masked by `failure.is_some()`.
+        INJECT_URING_ESCALATE.with(|f| f.set(true));
+        let escalated = hash_uring_1t(blake3::Mode::Plain, &file, all.len());
+        INJECT_URING_ESCALATE.with(|f| f.set(false));
+        assert!(
+            matches!(escalated, Err(Failure::Err(ref e)) if e.raw_os_error() == Some(libc::EIO)),
+            "later in-flight EIO must override earlier Failure::Unavailable"
+        );
+    }
+
+    /// With `THREADS == 1`, a cold file `>= DIRECT_MIN` uses `hash_uring_1t`
+    /// without starting the global thread pool.
+    #[test]
+    fn one_thread_cold_large_file_uses_uring_direct_without_starting_pool() {
+        blake3::initialize();
+        crate::THREADS.set(std::num::NonZeroUsize::MIN).expect("fresh test process");
+        let dir = crate::tempfile::tempdir().unwrap();
+        let all: Vec<u8> = (0..DIRECT_MIN as usize + 4096).map(|i: usize| (i.wrapping_mul(53) ^ (i >> 7)) as u8).collect();
+        let probe = dir.path().join("probe");
+        std::fs::write(&probe, &all[..4096]).unwrap();
+        if std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(&probe).is_err()
+            || crate::uring::Uring::acquire(URING_ENTRIES).map(|r| r.release()).is_err()
+        {
+            return;
+        }
+        crate::linux_pipe::set_force_miss(true);
+        for (len, expect_direct) in [(DIRECT_MIN as usize - 1, 0), (DIRECT_MIN as usize, 1), (all.len(), 1)] {
+            let path = dir.path().join(format!("1t-{len}"));
+            std::fs::write(&path, &all[..len]).unwrap();
+            let args = crate::Args::for_test_plain(vec![path.clone()]);
+            URING_DIRECT_HASHED.with(|h| h.set(0));
+            assert_eq!(
+                crate::hash_path_hash(&args, &path, &crate::file_end::StdinContext::current(), None).unwrap(),
+                blake3::convenience::hash(&all[..len]),
+                "len={len}"
+            );
+            assert_eq!(URING_DIRECT_HASHED.with(|h| h.get()), expect_direct, "len={len}");
+        }
+        crate::linux_pipe::set_force_miss(false);
+        assert_eq!(crate::actual_pool_threads(), 0, "1-thread io_uring+O_DIRECT must not initialize the global thread pool");
     }
 }
