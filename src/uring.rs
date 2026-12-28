@@ -409,14 +409,16 @@ impl Uring {
         }
         let enter_flags = if need_getevents { IORING_ENTER_GETEVENTS } else { 0 };
         // Sound: `self.sq_head` points into this ring's live SQ mapping.
-        if let Err(reason) = run_submit_loop(
+        if run_submit_loop(
             to_submit,
             min_complete,
             self.local_sq_tail,
             || unsafe { (*self.sq_head).load(Ordering::Acquire) },
             |rem| enter(self.fd.as_raw_fd(), rem, min_complete, enter_flags),
-        ) {
-            abort_submit_progress(reason);
+        )
+        .is_err()
+        {
+            std::process::abort();
         }
     }
 
@@ -551,12 +553,6 @@ pub(crate) fn reconcile_submit_progress(
     Err("io_uring_enter made zero submission progress with pending SQEs")
 }
 
-#[cold]
-fn abort_submit_progress(reason: &str) -> ! {
-    crate::file_end::write_fatal_fmt(format_args!("b3sum: {reason}; stopping before pending reads' buffers can be released\n"));
-    std::process::abort()
-}
-
 /// The most one read is asked for: less than the 4 GiB that a request's
 /// 32-bit length can say.
 pub(crate) const READ_MAX: usize = 1 << 30;
@@ -659,8 +655,6 @@ fn enter(fd: RawFd, to_submit: u32, min_complete: u32, flags: u32) -> EnterOutco
     if matches!(err.raw_os_error(), Some(libc::EAGAIN | libc::EBUSY)) {
         return EnterOutcome::Retryable;
     }
-    let errno = err.raw_os_error().unwrap_or(0);
-    crate::file_end::write_fatal_fmt(format_args!("b3sum: io_uring_enter failed (errno {errno}); stopping before pending reads' buffers can be released\n"));
     std::process::abort()
 }
 
@@ -669,12 +663,9 @@ impl Drop for Uring {
         // Closing a ring does not wait for its reads: the kernel may write
         // a queued read's buffer after this returns, and whoever drops the
         // ring frees those buffers next. So a ring dropped with a read in
-        // flight (a return or a panic past it) stops the process here.
+        // flight (a return or a panic past it) stops the process here with
+        // zero fail-stop I/O.
         if self.in_flight != 0 {
-            crate::file_end::write_fatal_fmt(format_args!(
-                "b3sum: an io_uring was dropped with {} reads in flight; stopping before their buffers can be released\n",
-                self.in_flight
-            ));
             std::process::abort()
         }
         // Owned mappings (`_sqes_map`, `_cq_map`, `_sq_map`) and `fd` drop
@@ -789,7 +780,7 @@ mod test {
             return;
         }
         assert_eq!(output.status.signal(), Some(libc::SIGABRT), "{:?}: {:?}", output.status, output.stderr);
-        assert!(String::from_utf8_lossy(&output.stderr).contains("dropped with 1 reads in flight"));
+        assert!(output.stderr.is_empty(), "crash-only abort must perform zero stderr I/O, got {:?}", output.stderr);
     }
 
     /// Fatal abort must not block even when fd 2 is a completely full,
@@ -861,7 +852,7 @@ mod test {
             .output()
             .unwrap();
         assert_eq!(output.status.signal(), Some(libc::SIGABRT), "{:?}: {:?}", output.status, output.stderr);
-        assert!(String::from_utf8_lossy(&output.stderr).contains("stopping before pending reads' buffers can be released"));
+        assert!(output.stderr.is_empty(), "crash-only abort must perform zero stderr I/O, got {:?}", output.stderr);
     }
 
     #[test]

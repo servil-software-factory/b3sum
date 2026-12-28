@@ -496,27 +496,6 @@ pub(crate) fn flush_stdout_on_exit() -> io::Result<()> {
     Ok(())
 }
 
-/// Best-effort write directly to `STD_ERROR_HANDLE` without heap allocation.
-#[allow(dead_code)]
-pub(crate) fn write_fatal_best_effort(msg: &[u8]) {
-    // Sound: queries the process's standard error handle.
-    let h = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
-    if !is_valid_handle(h) {
-        return;
-    }
-    let mut rem = msg;
-    while !rem.is_empty() {
-        let n = u32::try_from(rem.len().min(u32::MAX as usize)).expect("clamped to u32::MAX");
-        let mut wr: DWORD = 0;
-        // Sound: `rem.as_ptr()` has `n` readable bytes; `h` is valid.
-        let ok = unsafe { WriteFile(h, rem.as_ptr(), n, &mut wr, ptr::null_mut()) };
-        if ok == 0 || wr == 0 {
-            break;
-        }
-        rem = &rem[usize::try_from(wr).expect("u32 fits in usize")..];
-    }
-}
-
 /// Check whether `path` refers to the same Windows stream identity as `stream`.
 pub(crate) fn path_matches_stream(path: &Path, stream: StreamId) -> bool {
     if stream == StreamId::UnknownStream {

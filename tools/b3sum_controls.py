@@ -149,15 +149,22 @@ CONTROLS = [
     (
         "a ring dropped with reads in flight stops the process (#442)",
         "src/uring.rs",
-        "        if self.in_flight != 0 {\n            crate::file_end::write_fatal_fmt(",
-        "        if false {\n            crate::file_end::write_fatal_fmt(",
+        "        if self.in_flight != 0 {\n            std::process::abort()\n        }",
+        "        if false {\n            std::process::abort()\n        }",
         "uring::test::a_ring_dropped_with_a_read_in_flight_stops_the_process",
     ),
     (
         "a failed io_uring_enter stops the process (#409)",
         "src/uring.rs",
-        "    crate::file_end::write_fatal_fmt(format_args!(\"b3sum: io_uring_enter failed (errno {errno}); stopping before pending reads' buffers can be released\\n\"));\n    std::process::abort()",
-        "    crate::file_end::write_fatal_fmt(format_args!(\"b3sum: io_uring_enter failed (errno {errno}); stopping before pending reads' buffers can be released\\n\"));\n    EnterOutcome::Interrupted",
+        "    if matches!(err.raw_os_error(), Some(libc::EAGAIN | libc::EBUSY)) {\n        return EnterOutcome::Retryable;\n    }\n    std::process::abort()",
+        "    if matches!(err.raw_os_error(), Some(libc::EAGAIN | libc::EBUSY)) {\n        return EnterOutcome::Retryable;\n    }\n    EnterOutcome::Interrupted",
+        "uring::test::failed_enter_stops_before_unwinding",
+    ),
+    (
+        "crash-only io_uring_enter abort performs zero stderr I/O",
+        "src/uring.rs",
+        "    if matches!(err.raw_os_error(), Some(libc::EAGAIN | libc::EBUSY)) {\n        return EnterOutcome::Retryable;\n    }\n    std::process::abort()",
+        "    if matches!(err.raw_os_error(), Some(libc::EAGAIN | libc::EBUSY)) {\n        return EnterOutcome::Retryable;\n    }\n    let _ = unsafe { libc::write(2, b\"leaked\\n\".as_ptr().cast(), 7) };\n    std::process::abort()",
         "uring::test::failed_enter_stops_before_unwinding",
     ),
     (

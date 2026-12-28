@@ -194,7 +194,6 @@ struct AbortIfInFlight<'a>(&'a Cell<usize>);
 impl Drop for AbortIfInFlight<'_> {
     fn drop(&mut self) {
         if self.0.get() != 0 {
-            crate::file_end::write_fatal_fmt(format_args!("b3sum: unwinding with {} io_uring room reads in flight; aborting\n", self.0.get()));
             std::process::abort();
         }
     }

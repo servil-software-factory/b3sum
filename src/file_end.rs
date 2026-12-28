@@ -187,11 +187,15 @@ impl Read for RawStdin {
 
 /// Best-effort write of a short fatal diagnostic (`<= 512` bytes) to fd 2
 /// without locking `std::io::stderr()`, allocating, or mutating fd 2's
-/// open-file flags. Async-signal-safe: uses only `fcntl`, `fstat`, `open`,
-/// `write`, `send`, and `close`.
+/// Best-effort diagnostic writer for user-facing `SIGBUS` explanations on
+/// concurrently truncated memory-mapped files (see `explain_sigbus` and
+/// `README.md`). Internal invariant and kernel-contract aborts (`uring.rs`,
+/// `linux_pipe.rs`) terminate directly via `std::process::abort()` with zero
+/// fail-stop I/O per the Servil Software Factory Manual (Chapter 3).
 ///
-/// Checks that fd 2 is actually open for writing (`F_GETFL` access mode is not
-/// `O_RDONLY`), then classifies fd 2 with `fstat(2)`:
+/// Async-signal-safe: uses only `fcntl`, `fstat`, `open`, `write`, `send`,
+/// and `close`. Checks that fd 2 is actually open for writing (`F_GETFL`
+/// access mode is not `O_RDONLY`), then classifies fd 2 with `fstat(2)`:
 /// - `S_IFREG`: writes directly to fd 2 (preserves the caller's file offset and
 ///   `O_APPEND` mode, and never waits on a pipe reader; on local storage this
 ///   completes promptly, though a stalled FUSE or network mount can still wait
@@ -300,17 +304,6 @@ pub(crate) fn write_fatal_best_effort(msg: &[u8]) {
         }
         _ => {}
     }
-}
-
-/// Format a short fatal diagnostic into a fixed stack buffer (no heap
-/// allocation, no `stderr` mutex) and emit it via [`write_fatal_best_effort`].
-#[cfg(target_os = "linux")]
-pub(crate) fn write_fatal_fmt(args: core::fmt::Arguments<'_>) {
-    let mut buf = [0u8; 256];
-    let mut rem = &mut buf[..];
-    let _ = io::Write::write_fmt(&mut rem, args);
-    let rem_len = rem.len();
-    write_fatal_best_effort(&buf[..buf.len() - rem_len]);
 }
 
 #[cfg(test)]
