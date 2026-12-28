@@ -185,8 +185,6 @@ impl Read for RawStdin {
     }
 }
 
-/// Best-effort write of a short fatal diagnostic (`<= 512` bytes) to fd 2
-/// without locking `std::io::stderr()`, allocating, or mutating fd 2's
 /// Best-effort diagnostic writer for user-facing `SIGBUS` explanations on
 /// concurrently truncated memory-mapped files (see `explain_sigbus` and
 /// `README.md`). Internal invariant and kernel-contract aborts (`uring.rs`,

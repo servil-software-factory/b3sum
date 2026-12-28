@@ -6,6 +6,13 @@ standard input, like `sha256sum` or `md5sum`. This is `blake3-servil`'s
 
 <img src="docs/images/b3sum-epyc-1000-files.svg" alt="Hashing a tree of 1000 files on an AMD EPYC 9255: b3sums on every core and on one thread, beside sha1sum, sha256sum and md5sum, in GB/s" width="720">
 
+## Contract
+
+- **Supported targets (enforced at build time in `build.rs`):** `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`, and `x86_64-pc-windows-gnu`. Other targets are refused at compile time (use official upstream [BLAKE3 `b3sum`](https://github.com/BLAKE3-team/BLAKE3)).
+- **Fail-closed CLI & crash-only invariants:** Exits `0` only when every requested file/check succeeds; returns non-zero on I/O errors, malformed checkfiles, or digest mismatches without printing a bogus positive verdict. Internal invariant and kernel-contract violations abort directly (`std::process::abort`) with zero fail-stop I/O ([SSF Manual Ch. 3](https://github.com/servil-software-factory/.github/blob/main/manual/03-crash-only.md)).
+- **Caller obligations for live files:** Like `sha256sum` and upstream `b3sum`, `b3sum` does not lock input files. Pass `--no-mmap` when hashing concurrently modified files, or hash a filesystem snapshot if you need a guaranteed point-in-time digest (see [What b3sum reads](#what-b3sum-reads) and [SECURITY.md](SECURITY.md)).
+- **Scope & verification limits:** Pre-1.0 CLI crate (`b3sums` on crates.io). See [QUALITY.md](QUALITY.md) and [SECURITY.md](SECURITY.md) for what is formally proved and what lies outside the verification boundary.
+
 # Installation
 
 ## Prebuilt Linux and Windows binaries
@@ -212,11 +219,12 @@ in-place overwrites.
 On Linux, `b3sum` can read cold regular files with direct I/O (bypassing the
 page cache) as an eligible optimization for standard digests (`--seek 0` with
 length `<= 32`, including under `--no-mmap`) or `--outboard`, subject to size,
-thread-budget, and filesystem support: a single cold file of 4 MiB or more with
-multiple threads, multiple cold files of 32 MiB or more when at least 4
-direct-I/O threads per file worker are available (or 4 MiB or more with multiple
-threads when `io_uring` is unavailable), or any eligible cold file of 4 MiB or
-more with `--outboard`. Bypassing the cache avoids extra memory copies and leaves the page cache undisturbed when hashing large sets of files
+thread-budget, and filesystem support: a single cold file of 4 MiB or more
+(using multi-threaded `O_DIRECT` when multiple threads are available, or
+single-threaded `io_uring` + `O_DIRECT` with `--num-threads 1`), multiple cold
+files of 32 MiB or more when at least 4 direct-I/O threads per file worker are
+available (or 4 MiB or more with multiple threads when `io_uring` is
+unavailable), or any eligible cold file of 4 MiB or more with `--outboard`. Bypassing the cache avoids extra memory copies and leaves the page cache undisturbed when hashing large sets of files
 once. On a Ryzen 9700X with NVMe storage, hashing a cold 1 GiB file drops from
 0.22 s through the page cache to 0.10 s with direct I/O (measured with
 `bench-hashes`).
@@ -250,13 +258,18 @@ $ ls outboards
 
 This standalone CLI crate (`b3sums`) is pre-1.0 software maintained under the
 [Servil Software Factory standards](https://github.com/servil-software-factory/.github/blob/main/profile/README.md)
-and [Chapter 1](https://github.com/servil-software-factory/.github/blob/main/manual/01-philosophy.md).
+and [Servil Software Factory Manual](https://github.com/servil-software-factory/.github/tree/main/manual)
+([Chapter 1](https://github.com/servil-software-factory/.github/blob/main/manual/01-philosophy.md),
+[Chapter 2](https://github.com/servil-software-factory/.github/blob/main/manual/02-contracts-and-caller-obligations.md),
+[Chapter 3](https://github.com/servil-software-factory/.github/blob/main/manual/03-crash-only.md)).
 Supported build targets are `x86_64-unknown-linux-gnu`,
-`aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin` (enforced in `build.rs`;
-for other platforms, see official upstream [BLAKE3 `b3sum`](https://github.com/BLAKE3-team/BLAKE3)).
-Static prebuilt release binaries and Linux `io_uring`/fault-control CI jobs
-target the two Linux triples; `aarch64-apple-darwin` is a source-build target
-tested in GitHub CI (no macOS prebuilt binary or controls job yet). `--num-threads`
+`aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`,
+and `x86_64-pc-windows-gnu` (enforced in `build.rs`; for other platforms, see
+official upstream [BLAKE3 `b3sum`](https://github.com/BLAKE3-team/BLAKE3)).
+Static prebuilt release binaries cover Linux (`x86_64`, `aarch64`) and Windows
+(`x86_64-pc-windows-gnu`); `aarch64-apple-darwin` and `x86_64-pc-windows-msvc`
+are source-build targets tested in GitHub CI (`io_uring` and planted-fault
+controls run on Linux). `--num-threads`
 is capped internally at `max(64, 4 × CPUs)` up to `1024`. Incremental dev
 `--version` stamps hash tracked files, staged index entries, and non-ignored
 untracked files under tracked subdirectories (not unstaged root scratch files);
@@ -266,7 +279,7 @@ release scripts build from fresh `HEAD` clones.
 
 | Check | What it verifies | Known limits |
 |---|---|---|
-| `cargo nextest run --locked --release` | Unit, CLI, `--check`, `--outboard`, PTY, FD-budget, and `io_uring` tests on all three GitHub-hosted CI targets | Runs on GitHub-hosted VMs (not dedicated native fleet hardware); BLAKE3 kernel proofs live in `blake3-servil-core`, not this crate |
+| `cargo nextest run --locked --release` | Unit, CLI, `--check`, `--outboard`, PTY, FD-budget, and `io_uring` tests on all four GitHub-hosted CI targets | Runs on GitHub-hosted VMs (not dedicated native fleet hardware); BLAKE3 kernel proofs live in `blake3-servil-core`, not this crate |
 | `python3 tools/verify/run.py --controls` (Python 3.11+) | [Lean 4 source verification](tools/verify/README.md): 354 claims and 123 planted faults on macOS Arm64; 362 claims and 126 planted faults on Linux x86-64 (127 on Linux Arm64). The [checkfile reader](tools/verify/README.md#what-can-one-checkfile-read-return) counts LF in the 1 MiB cap. The [parser](tools/verify/README.md#which-lines-can-pass-the-parser) checks both text layouts, 64 lowercase hex digits, the exact 32 expected bytes and the name. The [Unix decoder](tools/verify/README.md#which-file-name-does-a-marked-record-mean) consumes every escape exactly once or rejects the name. Under the stated output contract, a canonical full-width record within the cap recovers the original lossless name and digest. On the serial path check the actual locked BLAKE3 startup (`initialize`, claim-before-self-test order, publication, pre-init panic, reuse, small turn), tree, context, digest comparison and standard output records. For short inputs (0–1,024 B per slice and raw context), cold initialization through stdout, `--check`, positioned EOF and one quiet checkfile record needs only the single-chunk worker and pool-width read (`Serial.Lower` is not used). Also checks XOF and Bao ordering, packet reads, EOF vs limits and promotion to streaming. A zero from a Linux cache probe alone is not EOF. A failed write credits only a prefix and prevents another flush from repeating it. | [Contracts and limits](tools/verify/README.md#explicit-boundary--tcb): `run_checks`, native and single-chunk workers, uncontended startup replies, library services for parallel and incremental work, path display and **output** escaping, file services and what stdout reports. No proof of concurrency, manifest authenticity, the whole CLI, actual OS effects, compiler or executable. |
 | `python3 tools/b3sum_controls.py` | 20 staged planted-fault controls on Linux (fd/ring/mmap/cancel/keyed/bounds/terminal-escaping regressions) | Targeted regression controls, not full repository-wide mutation coverage |
 | `python3 tools/unsafe_reasons.py` | Proximity check that shipped `unsafe` sites carry a `Sound:` comment and shipped `debug_assert*!` carries `Debug-only:` | Syntactic check; does not prove soundness of `unsafe` blocks |
