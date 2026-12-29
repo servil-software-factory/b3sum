@@ -1,6 +1,6 @@
 //! Buffered binary/text stdout writer and terminal-safe path/digest formatting.
 
-use crate::args::{self, OutputFormat, TextFormat};
+use crate::args::{OutputFormat, TextFormat};
 #[cfg(windows)]
 use crate::file_end;
 use crate::{Args, err};
@@ -216,12 +216,20 @@ pub(crate) fn filepath_to_string(filepath: &Path) -> FilepathString<'_> {
     }
 }
 
+/// Escape control and bidirectional characters in stderr diagnostic text so
+/// hostile filenames or OS error messages cannot forge log lines or inject
+/// terminal control sequences.
+pub(crate) fn sanitize_diag_str(s: &str) -> std::borrow::Cow<'_, str> {
+    escape_terminal_text(s, false)
+}
+
 /// Escape control and bidirectional characters in stderr diagnostic paths so a
 /// hostile filename cannot forge additional log lines or inject terminal
 /// control sequences.
 pub(crate) fn sanitize_diag_path(path: &Path) -> std::borrow::Cow<'_, str> {
-    match escape_terminal_text(&path.to_string_lossy(), false) {
-        std::borrow::Cow::Borrowed(_) => path.to_string_lossy(),
+    let lossy = path.to_string_lossy();
+    match escape_terminal_text(&lossy, false) {
+        std::borrow::Cow::Borrowed(_) => lossy,
         std::borrow::Cow::Owned(s) => std::borrow::Cow::Owned(s),
     }
 }
@@ -293,7 +301,6 @@ fn write_raw_output(output: blake3::OutputReader, args: &Args, out: &mut OutBuf)
 }
 
 pub(crate) fn print_output(output: blake3::OutputReader, path: &Path, args: &Args, out: &mut OutBuf) -> err::Result<()> {
-    let _ = args::TextFormat::Gnu;
     match args.output_format() {
         OutputFormat::Raw => write_raw_output(output, args, out),
         OutputFormat::Text(format) => write_formatted_line(path, format, out, |out| write_hex_output(output, args, out)),
