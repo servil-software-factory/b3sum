@@ -60,6 +60,9 @@ std::thread_local! {
     /// How many files this thread has set out to hash directly.
     #[cfg(test)]
     pub(crate) static HASHED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    /// How many files this thread has set out to hash via parallel buffered `pread`.
+    #[cfg(test)]
+    pub(crate) static BUFFERED_HASHED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     /// How many files this thread has hashed via single-thread `io_uring` + `O_DIRECT`.
     #[cfg(test)]
     pub(crate) static URING_DIRECT_HASHED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
@@ -430,6 +433,38 @@ fn reduce_piece_cvs(tree: &TreeHasher, mut cvs: Vec<Cv>, mut last: LastCv, len: 
     Ok(tree.root_hash(&cvs[0], &last, len as u64))
 }
 
+/// L2-resident read stride for parallel buffered `--no-mmap` reads:
+/// 256 KiB (`16` groups = `1/8` of `PIECE`) fits inside every target CPU's
+/// private L2 cache so `pread` writes hot into L2 and `TreeHasher` hashes
+/// directly from L2 with `8x` fewer page faults (`4 MiB` total across 16 threads).
+const BUFFERED_STRIDE: usize = 256 << 10;
+const SUB_PER_PIECE: usize = PIECE / BUFFERED_STRIDE;
+const _: () = assert!(PIECE == SUB_PER_PIECE * BUFFERED_STRIDE && SUB_PER_PIECE == 8);
+
+/// Read `want` bytes (`<= buf.len()`) from `fd` at `offset` into `buf`
+/// via `pread_retry`, returning `Failure::Changed` on early EOF.
+fn pread_buffered_exact(fd: std::os::fd::RawFd, buf: &mut [core::mem::MaybeUninit<u8>], want: usize, offset: u64) -> Result<(), Failure> {
+    assert!(want <= buf.len());
+    let mut got = 0usize;
+    while got < want {
+        // Sound: `got < want <= buf.len()`, so `buf[got..want]` is
+        // exclusively writable storage inside `buf`.
+        let dst = unsafe { buf.as_mut_ptr().cast::<u8>().add(got) };
+        // Sound: `dst..dst+(want-got)` lies within `buf` and is exclusively owned.
+        match unsafe { crate::file_end::pread_retry(fd, dst, want - got, offset + got as u64) } {
+            Ok(0) => return Err(Failure::Changed),
+            Ok(n) => got += n,
+            Err(err) => {
+                if matches!(err.raw_os_error(), Some(libc::ESPIPE | libc::EINVAL | libc::EOPNOTSUPP)) {
+                    return Err(Failure::Unavailable);
+                }
+                return Err(Failure::Err(err));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The hash of the open `file`, of `len` bytes (`len > PIECE`, two pieces or
 /// more), read directly: each piece's subtree hashed by the thread that read
 /// it, on its own core's kernels, then the pieces' parents a layer at a time.
@@ -457,6 +492,116 @@ pub(crate) fn hash(mode: blake3::Mode, file: &std::fs::File, len: usize, threads
             }
         })?;
     }
+    let last = last.into_inner().expect("the last piece was read");
+    cvs.truncate(pieces - 1);
+    reduce_piece_cvs(&tree, cvs, last, len)
+}
+
+/// The hash of the open `file`, of `len` bytes (`len > PIECE`, two pieces or
+/// more), read in parallel through the page cache via `pread` in L2-resident
+/// `256 KiB` strides without `mmap` or `O_DIRECT`: scales copy-from-cache and
+/// hashing across cores for `--no-mmap` runs at ~`4 MiB` total worker buffer
+/// RSS while detecting truncation or growth as [`Failure::Changed`].
+pub(crate) fn hash_buffered(mode: blake3::Mode, file: &std::fs::File, len: usize, threads: usize) -> Result<blake3::Hash, Failure> {
+    use std::os::fd::AsRawFd;
+    assert!(len > PIECE, "two pieces or more");
+    #[cfg(test)]
+    BUFFERED_HASHED.with(|h| h.set(h.get() + 1));
+    const SUB_LEVEL: u32 = level_of(BUFFERED_STRIDE as u64);
+    let tree = TreeHasher::new(mode);
+    let pieces = len.div_ceil(PIECE);
+    let mut cvs = Vec::new();
+    if cvs.try_reserve_exact(pieces).is_err() {
+        return Err(Failure::Unavailable);
+    }
+    cvs.resize(pieces, Cv::unset());
+    let last = std::sync::OnceLock::new();
+    let threads = threads.min(pieces).max(1);
+    let fd = file.as_raw_fd();
+    struct Shared<'a> {
+        pieces: core::iter::Enumerate<core::slice::ChunksMut<'a, Cv>>,
+        failure: Option<Failure>,
+    }
+    let shared = std::sync::Mutex::new(Shared { pieces: cvs.chunks_mut(1).enumerate(), failure: None });
+    let record_failure = |fail: Failure| {
+        let mut s = shared.lock().unwrap();
+        if s.failure.as_ref().is_none_or(|cur| fail.priority() > cur.priority()) {
+            s.failure = Some(fail);
+        }
+    };
+    {
+        let tree = tree.clone().on_this_core();
+        let work = || {
+            let mut buf = Box::<[u8]>::new_uninit_slice(BUFFERED_STRIDE);
+            let mut sub_cvs = [Cv::unset(); SUB_PER_PIECE];
+            loop {
+                let next_piece = {
+                    let mut s = shared.lock().unwrap();
+                    if s.failure.is_some() {
+                        return;
+                    }
+                    s.pieces.next()
+                };
+                let Some((i, cv_slot)) = next_piece else { return };
+                let base_off = i * PIECE;
+                let want = PIECE.min(len - base_off);
+                let sub_count = want.div_ceil(BUFFERED_STRIDE);
+                for s in 0..sub_count {
+                    let sub_off = base_off + s * BUFFERED_STRIDE;
+                    let sub_want = BUFFERED_STRIDE.min(len - sub_off);
+                    if let Err(fail) = pread_buffered_exact(fd, &mut buf, sub_want, sub_off as u64) {
+                        record_failure(fail);
+                        return;
+                    }
+                    // Sound: `pread_buffered_exact` initialized `buf[..sub_want]`.
+                    let bytes = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), sub_want) };
+                    let sub_index = (i * SUB_PER_PIECE + s) as u64;
+                    if i + 1 == pieces && s + 1 == sub_count {
+                        let mut last_cv = tree.last_cv(sub_index << SUB_LEVEL, bytes);
+                        let mut n = s;
+                        let mut tmp = [Cv::unset(); SUB_PER_PIECE / 2];
+                        while n > 0 {
+                            let pairs = n / 2;
+                            if n % 2 == 1 {
+                                last_cv = tree.last_parent_cv(&sub_cvs[2 * pairs], &last_cv);
+                            }
+                            if pairs > 0 {
+                                tree.parent_cvs(&sub_cvs[..2 * pairs], &mut tmp[..pairs]);
+                                sub_cvs[..pairs].copy_from_slice(&tmp[..pairs]);
+                            }
+                            n = pairs;
+                        }
+                        last.set(last_cv).expect("one thread reads the last piece");
+                    } else {
+                        sub_cvs[s] = tree.subtree_cv(SUB_LEVEL, sub_index, bytes);
+                    }
+                }
+                if i + 1 < pieces {
+                    let mut l1 = [Cv::unset(); 4];
+                    let mut l2 = [Cv::unset(); 2];
+                    tree.parent_cvs(&sub_cvs, &mut l1);
+                    tree.parent_cvs(&l1, &mut l2);
+                    tree.parent_cvs(&l2, cv_slot);
+                }
+            }
+        };
+        if threads == 1 {
+            work();
+        } else {
+            std::thread::scope(|scope| {
+                for _ in 1..threads {
+                    if std::thread::Builder::new().spawn_scoped(scope, work).is_err() {
+                        break;
+                    }
+                }
+                work();
+            });
+        }
+    }
+    if let Some(fail) = shared.into_inner().unwrap().failure {
+        return Err(fail);
+    }
+    probe_eof(file, len)?;
     let last = last.into_inner().expect("the last piece was read");
     cvs.truncate(pieces - 1);
     reduce_piece_cvs(&tree, cvs, last, len)
@@ -693,5 +838,49 @@ mod test {
         }
         crate::linux_pipe::set_force_miss(false);
         assert_eq!(crate::actual_pool_threads(), 0, "1-thread io_uring+O_DIRECT must not initialize the global thread pool");
+    }
+
+    /// Parallel buffered `pread` (`hash_buffered`) hashes bit-identically across
+    /// every `256 KiB` sub-stride boundary (`1..=8` sub-pieces in the last `PIECE`),
+    /// thread counts, and modes without requiring `O_DIRECT` or `mmap`, and
+    /// rejects mismatched lengths as `Failure::Changed`.
+    #[test]
+    fn a_file_read_buffered_hashes_as_its_bytes_do() {
+        blake3::initialize();
+        let dir = crate::tempfile::tempdir().unwrap();
+        let all: Vec<u8> = (0..5 * PIECE + 12_345).map(|i: usize| (i.wrapping_mul(41) ^ (i >> 11)) as u8).collect();
+        let key = [0x55u8; 32];
+        let lens = [
+            PIECE + 1,
+            PIECE + BUFFERED_STRIDE - 1,
+            PIECE + BUFFERED_STRIDE,
+            PIECE + BUFFERED_STRIDE + 1,
+            PIECE + 2 * BUFFERED_STRIDE + 7,
+            PIECE + 3 * BUFFERED_STRIDE,
+            PIECE + 4 * BUFFERED_STRIDE + 1,
+            PIECE + 5 * BUFFERED_STRIDE + 3,
+            PIECE + 6 * BUFFERED_STRIDE,
+            PIECE + 7 * BUFFERED_STRIDE + 5,
+            2 * PIECE,
+            3 * PIECE + 4096,
+            all.len(),
+        ];
+        for len in lens {
+            let path = dir.path().join(format!("buf-{len}"));
+            std::fs::write(&path, &all[..len]).unwrap();
+            let file = std::fs::File::open(&path).unwrap();
+            for mode in [blake3::Mode::Plain, blake3::Mode::Keyed(&key)] {
+                let want = blake3::convenience::hash_with(mode, &all[..len]);
+                for threads in [1, 2, 5] {
+                    assert!(matches!(hash_buffered(mode, &file, len, threads), Ok(h) if h == want), "len={len} threads={threads}");
+                }
+                for wrong in [len + 1, len - 1, len + BUFFERED_STRIDE, len + PIECE, len - PIECE] {
+                    if wrong == len || wrong <= PIECE {
+                        continue;
+                    }
+                    assert!(matches!(hash_buffered(mode, &file, wrong, 2), Err(Failure::Changed)), "len={len} wrong={wrong}");
+                }
+            }
+        }
     }
 }
