@@ -13,7 +13,7 @@ Please include:
 `b3sums` is a **Pre-1.0 Candidate** on the path to `1.0` Official status (see [`servil-software-factory/.github/profile/README.md`](https://github.com/servil-software-factory/.github/blob/main/profile/README.md)). Active security fixes and advisories apply to the latest published `0.x` release line.
 
 **What `b3sum` defends against:**
-- Silent truncation or mis-hashing on growing, shrinking, or pseudo-files (size hints never terminate reads; `O_DIRECT` and Windows parallel `ReadFile` issue a post-read 1-byte EOF probe and fall back to sequential streaming on concurrent modification).
+- Size hints never terminate reads (pseudo-files like `/proc` and growing files are read to real EOF; `O_DIRECT` and Windows parallel `ReadFile` issue a post-read 1-byte EOF probe and retry sequentially on detected length changes; sequential streaming itself cannot provide filesystem snapshot semantics against in-place writes or truncation of already-read bytes).
 - Terminal control-sequence / bidirectional-override injection from hostile filenames, manifests, or OS diagnostics (`escape_terminal_text` & `is_terminal_hazard`).
 - Memory exhaustion from hostile `--check` manifests (hard 1 MiB line cap + 8 MiB retained batch cap).
 - Cross-platform Windows `--check` path-separator confusion (`\` normalized to `/` on output; `\` rejected post-unescaping on Windows).

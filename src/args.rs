@@ -148,7 +148,7 @@ fn push_positional(file: &mut Vec<PathBuf>, arg: OsString, expand_glob: bool) ->
         bail!("a value is required for '[FILE]...' but an empty path was supplied");
     }
     if expand_glob {
-        let matches = crate::win_glob::expand_single_glob(&arg);
+        let matches = crate::win_glob::expand_single_glob(&arg)?;
         if !matches.is_empty() {
             file.extend(matches);
             return Ok(());

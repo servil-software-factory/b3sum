@@ -129,11 +129,6 @@ fn print_and_exit(bytes: &[u8]) -> ! {
         let _ = io::stderr().flush();
         std::process::exit(1);
     }
-    if let Err(e) = file_end::flush_stdout_on_exit() {
-        eprintln_safe!("{NAME}: {e}");
-        let _ = io::stderr().flush();
-        std::process::exit(1);
-    }
     std::process::exit(0);
 }
 
@@ -1704,9 +1699,12 @@ fn main() -> err::Result<()> {
     if args.check() && files_failed > 0 {
         eprintln_safe!("{}: WARNING: {} computed checksum{} did NOT match", NAME, files_failed, if files_failed == 1 { "" } else { "s" },);
     }
+    #[cfg(unix)]
     let mut status = if files_failed > 0 || checkfiles_failed > 0 { 1 } else { 0 };
+    #[cfg(not(unix))]
+    let status = if files_failed > 0 || checkfiles_failed > 0 { 1 } else { 0 };
+    #[cfg(unix)]
     if status == 0 && out.wrote_any() {
-        #[cfg(unix)]
         // Sound: stdout has been flushed and no further writes to fd 1 occur
         // before `_exit`; checking `close(1)` surfaces delayed regular-file or
         // network-filesystem writeback/quota errors.
@@ -1716,11 +1714,6 @@ fn main() -> err::Result<()> {
                 eprintln_safe!("{NAME}: {err}");
                 status = 1;
             }
-        }
-        #[cfg(windows)]
-        if let Err(err) = file_end::flush_stdout_on_exit() {
-            eprintln_safe!("{NAME}: {err}");
-            status = 1;
         }
     }
     use std::io::Write;

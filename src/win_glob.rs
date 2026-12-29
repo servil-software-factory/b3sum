@@ -179,9 +179,11 @@ pub(crate) fn wildcard_match_u16(pattern: &[u16], text: &[u16]) -> bool {
 
 /// Expand a single-directory-level wildcard pattern (`*.bin`, `dir\*.txt`,
 /// `dir/a?c.dat`) directly over UTF-16 code units against the filesystem.
-/// Returns matching `PathBuf`s sorted deterministically, or empty if no
-/// matches exist (caller keeps the original literal pattern).
-pub(crate) fn expand_single_glob(pattern: &OsStr) -> Vec<PathBuf> {
+/// Returns matching `PathBuf`s sorted deterministically, or empty if the
+/// directory does not exist / cannot be opened or no matches exist (caller
+/// keeps the original literal pattern). Propagates mid-iteration `read_dir`
+/// entry I/O errors fail-closed instead of silently hashing a partial subset.
+pub(crate) fn expand_single_glob(pattern: &OsStr) -> std::io::Result<Vec<PathBuf>> {
     let units = os_to_utf16(pattern);
     let sep_pos = units.iter().rposition(|&u| u == u16::from(b'\\') || u == u16::from(b'/'));
     let (dir_units, file_pat) = match sep_pos {
@@ -190,15 +192,16 @@ pub(crate) fn expand_single_glob(pattern: &OsStr) -> Vec<PathBuf> {
     };
     let has_dir_glob = dir_units.iter().any(|&u| u == u16::from(b'*') || u == u16::from(b'?'));
     if file_pat.is_empty() || has_dir_glob {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let dir_os = utf16_to_os(dir_units);
     let read_target = if dir_units.is_empty() { Path::new(".") } else { Path::new(&dir_os) };
     let Ok(entries) = std::fs::read_dir(read_target) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut matched: Vec<(Vec<u16>, Vec<u16>, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry?;
         let name = entry.file_name();
         let name_units = os_to_utf16(&name);
         if wildcard_match_u16(file_pat, &name_units) {
@@ -215,7 +218,7 @@ pub(crate) fn expand_single_glob(pattern: &OsStr) -> Vec<PathBuf> {
         }
     }
     matched.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    matched.into_iter().map(|(_, _, p)| p).collect()
+    Ok(matched.into_iter().map(|(_, _, p)| p).collect())
 }
 
 /// Cross-check raw `GetCommandLineW()` tokens against `std_args`. Returns

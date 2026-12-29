@@ -30,6 +30,7 @@ impl OutBuf {
     }
 
     #[inline]
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn wrote_any(&self) -> bool {
         self.wrote_any
     }

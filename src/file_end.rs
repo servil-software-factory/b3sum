@@ -74,6 +74,11 @@ impl FdMeta {
     pub(crate) fn is_file(self) -> bool {
         self.kind == FileKind::Regular
     }
+
+    #[inline]
+    pub(crate) fn stream_id(self) -> Option<StreamId> {
+        (self.kind == FileKind::Stream).then_some(self.id)
+    }
 }
 
 /// Whether `rdev` is Linux's cloning PTY master multiplexor `/dev/ptmx` (5, 2).
