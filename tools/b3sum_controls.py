@@ -133,11 +133,18 @@ CONTROLS = [
         "unit_tests::collect_check_batch_enforces_retained_byte_budget",
     ),
     (
-        "SIGBUS exits promptly without blocking on undrained full stderr pipe (H5)",
+        "SIGBUS restores SIG_DFL disposition even if ignored by parent (H5a)",
         "src/main.rs",
-        "            file_end::write_fatal_best_effort(MESSAGE);",
-        "            let _ = unsafe { libc::write(2, MESSAGE.as_ptr().cast(), MESSAGE.len()) };",
-        "unit_tests::sigbus_exits_promptly_with_full_undrained_stderr_pipe_and_writes_when_writable",
+        "        if libc::sigemptyset(&mut sa.sa_mask) != 0 || libc::sigaction(libc::SIGBUS, &sa, core::ptr::null_mut()) != 0 {",
+        "        if false {",
+        "unit_tests::sigbus_terminates_immediately_even_when_blocked_or_ignored_with_full_stderr",
+    ),
+    (
+        "SIGBUS unblocks inherited signal mask via pthread_sigmask (H5b)",
+        "src/main.rs",
+        "            || libc::pthread_sigmask(libc::SIG_UNBLOCK, unblock.as_ptr(), core::ptr::null_mut()) != 0",
+        "            || false",
+        "unit_tests::sigbus_terminates_immediately_even_when_blocked_or_ignored_with_full_stderr",
     ),
     (
         "a read for a known size goes on to where a read gives no byte (#424)",

@@ -245,9 +245,9 @@ impl Args {
     /// The map of `file`, unless `--no-mmap` asked for none or the file
     /// cannot be mapped: the one place b3sum maps a file to hash it. A
     /// mapped file must not be modified in place while being hashed (see
-    /// `README.md`; pass `--no-mmap` for live or untrusted files). A
-    /// shortened file stops the process when its lost pages are read
-    /// (`explain_sigbus`). (BLAKE3 #432: the option was accepted and did
+    /// `README.md`; pass `--no-mmap` for live files). A shortened file stops
+    /// the process via default OS `SIGBUS` when its lost pages are read
+    /// (`reset_sigbus_default`). (BLAKE3 #432: the option was accepted and did
     /// nothing.)
     #[cfg(unix)]
     pub(crate) fn map(&self, file: &impl std::os::fd::AsRawFd, len: u64) -> Option<mmap::Mmap> {
@@ -258,7 +258,8 @@ impl Args {
         MAPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Sound: the mapping is read-only and the CLI documents that files
         // must not be modified concurrently while hashed (pass `--no-mmap`
-        // for mutable inputs; truncation triggers `explain_sigbus`).
+        // for mutable inputs; truncation outside the final page terminates
+        // immediately via default OS `SIGBUS`).
         unsafe { mmap::Mmap::map(file, len) }.ok()
     }
 
@@ -1650,50 +1651,34 @@ fn hash_inputs(args: &Args, stdin_ctx: &StdinContext, out: &mut OutBuf) -> u64 {
     failed
 }
 
+/// Ensure `SIGBUS` terminates the process immediately via the OS default
+/// disposition with zero application fail-stop I/O (Servil Software Factory
+/// Manual Ch. 3), even if a parent process inherited `SIG_IGN` or a blocked
+/// `SIGBUS` mask. Fails closed via `std::process::abort()` if the OS refuses
+/// to restore the disposition or unblock the signal.
 #[cfg(unix)]
-fn explain_sigbus() {
-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    extern "C" fn on_sigbus(_: libc::c_int) {
-        if !SAID.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            const MESSAGE: &[u8] = b"b3sum: a bus error while reading a mapped file; most likely another program truncated it, so no digest of it would be right. Hash the files again once nothing writes to them.\n";
-            file_end::write_fatal_best_effort(MESSAGE);
-            DONE.store(true, std::sync::atomic::Ordering::Release);
-        } else {
-            // Bounded wait so sibling worker threads faulting concurrently do
-            // not call `_exit(1)` before the winning thread finishes writing
-            // the non-blocking diagnostic to stderr.
-            for _ in 0..50_000_000u32 {
-                if DONE.load(std::sync::atomic::Ordering::Acquire) {
-                    break;
-                }
-                core::hint::spin_loop();
-            }
-        }
-        // Sound: `_exit` is async-signal-safe; terminate immediately without
-        // blocking on stderr or waiting in `pause()` for another handler.
-        unsafe { libc::_exit(1) };
-    }
-    // Sound: install `on_sigbus` with `sigaction`, masking `SIGPIPE`/`SIGTTOU`
-    // while the fatal diagnostic runs, and unblock `SIGBUS` in case a parent
-    // inherited a blocked mask so synchronous mapping faults reach the handler.
+fn reset_sigbus_default() {
+    // Sound: called before spawning worker threads; sets `SIG_DFL` via
+    // `sigaction` and unblocks `SIGBUS` via `pthread_sigmask` so synchronous
+    // mapping faults terminate immediately under the OS default disposition.
     unsafe {
         let mut sa: libc::sigaction = core::mem::zeroed();
-        sa.sa_sigaction = (on_sigbus as extern "C" fn(libc::c_int)) as usize;
-        let _ = libc::sigemptyset(&mut sa.sa_mask);
-        let _ = libc::sigaddset(&mut sa.sa_mask, libc::SIGPIPE);
-        let _ = libc::sigaddset(&mut sa.sa_mask, libc::SIGTTOU);
-        let _ = libc::sigaction(libc::SIGBUS, &sa, core::ptr::null_mut());
-
+        sa.sa_sigaction = libc::SIG_DFL;
+        if libc::sigemptyset(&mut sa.sa_mask) != 0 || libc::sigaction(libc::SIGBUS, &sa, core::ptr::null_mut()) != 0 {
+            std::process::abort();
+        }
         let mut unblock = core::mem::MaybeUninit::<libc::sigset_t>::uninit();
-        if libc::sigemptyset(unblock.as_mut_ptr()) == 0 && libc::sigaddset(unblock.as_mut_ptr(), libc::SIGBUS) == 0 {
-            let _ = libc::sigprocmask(libc::SIG_UNBLOCK, unblock.as_ptr(), core::ptr::null_mut());
+        if libc::sigemptyset(unblock.as_mut_ptr()) != 0
+            || libc::sigaddset(unblock.as_mut_ptr(), libc::SIGBUS) != 0
+            || libc::pthread_sigmask(libc::SIG_UNBLOCK, unblock.as_ptr(), core::ptr::null_mut()) != 0
+        {
+            std::process::abort();
         }
     }
 }
 
 #[cfg(not(unix))]
-fn explain_sigbus() {}
+fn reset_sigbus_default() {}
 
 fn main() -> err::Result<()> {
     #[cfg(unix)]
@@ -1702,7 +1687,7 @@ fn main() -> err::Result<()> {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
-    explain_sigbus();
+    reset_sigbus_default();
     blake3::initialize();
     let args = Args::parse()?;
     configure_threads(&args);

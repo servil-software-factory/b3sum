@@ -668,93 +668,41 @@ fn collect_check_batch_enforces_retained_byte_budget() {
     assert_eq!(batches, 5, "10 x 98-byte paths under 256-byte cap must yield 5 batches of 2");
 }
 
+#[cfg(unix)]
 #[test]
-fn sigbus_exits_promptly_with_full_undrained_stderr_pipe_and_writes_when_writable() {
-    // fatal SIGBUS termination must neither block on an undrained full
-    // stderr pipe nor stall in `pause()`, while still emitting the explanation
-    // when stderr is a writable file (and on Linux, a writable pipe/tty via
-    // `/proc/self/fd/2` with independent `O_NONBLOCK`).
+fn sigbus_terminates_immediately_even_when_blocked_or_ignored_with_full_stderr() {
+    // Crash-only fail-stop (Manual Ch. 3): `reset_sigbus_default()` resets
+    // `SIGBUS` to `SIG_DFL` and unblocks it so a mapping fault terminates
+    // immediately via default OS `SIGBUS` with zero application fail-stop I/O,
+    // even if a parent process ignored or blocked `SIGBUS` and stderr is a full
+    // undrained pipe.
     use std::os::fd::FromRawFd;
-    const CHILD: &str = "B3SUM_TEST_SIGBUS_HANDLER";
+    use std::os::unix::process::ExitStatusExt;
+    const CHILD: &str = "B3SUM_TEST_SIGBUS_DEFAULT";
     if std::env::var_os(CHILD).is_some() {
-        crate::explain_sigbus();
+        unsafe {
+            assert_ne!(libc::signal(libc::SIGBUS, libc::SIG_IGN), libc::SIG_ERR, "setup SIG_IGN failed");
+            let mut block = core::mem::MaybeUninit::<libc::sigset_t>::uninit();
+            assert_eq!(libc::sigemptyset(block.as_mut_ptr()), 0, "setup sigemptyset failed");
+            assert_eq!(libc::sigaddset(block.as_mut_ptr(), libc::SIGBUS), 0, "setup sigaddset failed");
+            assert_eq!(libc::pthread_sigmask(libc::SIG_BLOCK, block.as_ptr(), core::ptr::null_mut()), 0, "setup SIG_BLOCK failed");
+        }
+        crate::reset_sigbus_default();
         unsafe { libc::raise(libc::SIGBUS) };
         std::process::exit(0);
     }
 
-    // Subcase A: append-mode regular file (`2>>job.log`) preserves existing
-    // bytes at offset 0 and appends the explanation on every OS.
-    let dir = crate::tempfile::tempdir().unwrap();
-    let err_path = dir.path().join("sigbus.err");
-    std::fs::write(&err_path, b"EXISTING_LOG_PREFIX\n").unwrap();
-    let err_file = std::fs::OpenOptions::new().append(true).open(&err_path).unwrap();
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "unit_tests::sigbus_exits_promptly_with_full_undrained_stderr_pipe_and_writes_when_writable", "--nocapture"])
+    // Subcase A: writable stderr pipe receives zero application diagnostic bytes.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "unit_tests::sigbus_terminates_immediately_even_when_blocked_or_ignored_with_full_stderr", "--nocapture"])
         .env(CHILD, "1")
-        .stderr(std::process::Stdio::from(err_file))
-        .status()
+        .stdout(std::process::Stdio::null())
+        .output()
         .unwrap();
-    assert_eq!(status.code(), Some(1), "expected exit 1 on SIGBUS, got {status:?}");
-    let err_text = std::fs::read_to_string(&err_path).unwrap();
-    assert!(err_text.starts_with("EXISTING_LOG_PREFIX\n"), "fatal diagnostic must not overwrite existing log prefix, got {err_text:?}");
-    assert!(err_text.contains("bus error while reading a mapped file"), "expected SIGBUS diagnostic appended to regular-file stderr, got {err_text:?}");
+    assert_eq!(output.status.signal(), Some(libc::SIGBUS), "expected default SIGBUS with writable stderr, got {:?}", output.status);
+    assert!(output.stderr.is_empty(), "crash-only SIGBUS must emit zero application stderr I/O, got {:?}", String::from_utf8_lossy(&output.stderr));
 
-    // On Linux (when `/proc/self/fd/2` is reopenable for writing), both a
-    // writable pipe and an interactive PTY receive the explanation via
-    // independent `O_NONBLOCK`.
-    #[cfg(target_os = "linux")]
-    if std::fs::OpenOptions::new().write(true).open("/proc/self/fd/2").is_ok() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "unit_tests::sigbus_exits_promptly_with_full_undrained_stderr_pipe_and_writes_when_writable", "--nocapture"])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(1), "expected exit 1 on SIGBUS pipe, got {:?}", output.status);
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("bus error while reading a mapped file"),
-            "expected SIGBUS diagnostic on writable Linux pipe, got {:?}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-
-        // PTY subcase: interactive Linux terminal (`S_IFCHR`) receives SIGBUS explanation.
-        use std::io::Read as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let (mut master, slave_path) = unsafe {
-            let mfd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
-            assert!(mfd >= 0);
-            assert_eq!(libc::grantpt(mfd), 0);
-            assert_eq!(libc::unlockpt(mfd), 0);
-            let name = libc::ptsname(mfd);
-            assert!(!name.is_null());
-            let path = std::ffi::CStr::from_ptr(name).to_str().unwrap().to_owned();
-            (std::fs::File::from_raw_fd(mfd), path)
-        };
-        let slave = std::fs::OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOCTTY).open(&slave_path).unwrap();
-        let pty_status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "unit_tests::sigbus_exits_promptly_with_full_undrained_stderr_pipe_and_writes_when_writable", "--nocapture"])
-            .env(CHILD, "1")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::from(slave))
-            .status()
-            .unwrap();
-        assert_eq!(pty_status.code(), Some(1), "expected exit 1 on SIGBUS PTY, got {pty_status:?}");
-        let mut pty_text = Vec::new();
-        let mut tmp = [0u8; 512];
-        loop {
-            match master.read(&mut tmp) {
-                Ok(0) => break,
-                Ok(n) => pty_text.extend_from_slice(&tmp[..n]),
-                Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => panic!("PTY read error: {e}"),
-            }
-        }
-        let pty_str = String::from_utf8_lossy(&pty_text);
-        assert!(pty_str.contains("bus error while reading a mapped file"), "expected SIGBUS diagnostic on Linux PTY, got {pty_str:?}");
-    }
-
-    // Subcase B: completely stuffed, undrained stderr pipe whose reader stays
-    // open must still exit 1 promptly (bounded 8s deadline so regressions fail fast).
+    // Subcase B: completely stuffed, undrained stderr pipe still terminates immediately.
     let mut ends = [0i32; 2];
     assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
     let flags = unsafe { libc::fcntl(ends[1], libc::F_GETFL) };
@@ -770,13 +718,12 @@ fn sigbus_exits_promptly_with_full_undrained_stderr_pipe_and_writes_when_writabl
     assert_eq!(unsafe { libc::fcntl(ends[1], libc::F_SETFL, flags) }, 0);
     let stderr_file = unsafe { std::fs::File::from_raw_fd(ends[1]) };
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "unit_tests::sigbus_exits_promptly_with_full_undrained_stderr_pipe_and_writes_when_writable", "--nocapture"])
+        .args(["--exact", "unit_tests::sigbus_terminates_immediately_even_when_blocked_or_ignored_with_full_stderr", "--nocapture"])
         .env(CHILD, "1")
+        .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::from(stderr_file))
         .spawn()
         .unwrap();
-    // 8 s parent deadline (documented in `.config/nextest.toml`) so the SIGBUS
-    // planted-fault control fails cleanly instead of hitting nextest's 60 s cap.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -791,7 +738,7 @@ fn sigbus_exits_promptly_with_full_undrained_stderr_pipe_and_writes_when_writabl
         std::thread::sleep(std::time::Duration::from_millis(10));
     };
     unsafe { libc::close(ends[0]) };
-    assert_eq!(status.code(), Some(1), "expected immediate exit 1 with full stderr, got {status:?}");
+    assert_eq!(status.signal(), Some(libc::SIGBUS), "expected immediate default SIGBUS termination, got {status:?}");
 }
 
 #[cfg(target_os = "linux")]
