@@ -2246,8 +2246,24 @@ fn test_idle_ring_evicted_under_tight_fd_limit_across_checkfiles() {
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    // Sound: `pre_exec` runs only async-signal-safe syscalls (`sysconf`/`fcntl`/
+    // `setrlimit`) in the forked child before `exec`, and only adds `FD_CLOEXEC`
+    // to inherited non-CLOEXEC descriptors >= 3 so `std`'s internal CLOEXEC
+    // error-reporting pipe remains intact across `do_exec`.
     unsafe {
         cmd.pre_exec(|| {
+            // Mark any inherited non-CLOEXEC descriptors >= 3 (e.g. from test
+            // harnesses or job runners) `FD_CLOEXEC` so they close atomically at
+            // `exec` and `RLIMIT_NOFILE=5` reliably leaves slots 3 and 4 free
+            // for the checkfile and io_uring, without closing `std`'s own
+            // `FD_CLOEXEC` error pipe.
+            let open_max = libc::sysconf(libc::_SC_OPEN_MAX).clamp(3, 1024) as libc::c_int;
+            for fd in 3..open_max {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
+                    let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                }
+            }
             let lim = libc::rlimit { rlim_cur: 5, rlim_max: 5 };
             if libc::setrlimit(libc::RLIMIT_NOFILE, &lim) != 0 {
                 return Err(std::io::Error::last_os_error());

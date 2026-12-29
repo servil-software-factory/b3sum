@@ -795,6 +795,77 @@ fn hash_open_file_ex_streams_full_file_when_file_grows_during_direct_read() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn no_mmap_512k_to_4m_single_file_uses_small_sequential_without_streaming() {
+    use std::sync::atomic::Ordering;
+    blake3::initialize();
+    let dir = crate::tempfile::tempdir().unwrap();
+    let path = dir.path().join("mid-1m.bin");
+    let data: Vec<u8> = (0usize..(1 << 20) + 123).map(|i| (i.wrapping_mul(29) ^ (i >> 8)) as u8).collect();
+    std::fs::write(&path, &data).unwrap();
+    let mut args = crate::Args::for_test_plain(vec![path.clone()]);
+    args.no_mmap = true;
+    let before_mapped = crate::MAPPED.load(Ordering::Relaxed);
+    let before_streamed = crate::STREAMED.with(std::cell::Cell::get);
+    let before_buf = crate::direct::BUFFERED_HASHED.with(std::cell::Cell::get);
+    let hr = crate::hash_open_file_ex(&args, std::fs::File::open(&path).unwrap()).unwrap();
+    assert_eq!(hr.hash, blake3::convenience::hash(&data));
+    assert_eq!(hr.bytes_hashed, data.len() as u64);
+    assert_eq!(crate::MAPPED.load(Ordering::Relaxed), before_mapped, "--no-mmap must not map");
+    assert_eq!(crate::STREAMED.with(std::cell::Cell::get), before_streamed, "512 KiB..4 MiB --no-mmap must avoid 4 MiB streaming path");
+    assert_eq!(crate::direct::BUFFERED_HASHED.with(std::cell::Cell::get), before_buf);
+    assert_eq!(crate::actual_pool_threads(), 0, "512 KiB..4 MiB --no-mmap must not initialize the global thread pool");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn no_mmap_warm_large_single_file_uses_buffered_parallel_and_handles_growth() {
+    use std::io::Write;
+    use std::sync::atomic::Ordering;
+    blake3::initialize();
+    let dir = crate::tempfile::tempdir().unwrap();
+    let path = dir.path().join("warm-4m.bin");
+    let initial: Vec<u8> = (0..2 * crate::direct::PIECE + 777).map(|i| (i.wrapping_mul(31) ^ (i >> 10)) as u8).collect();
+    std::fs::write(&path, &initial).unwrap();
+    let mut args = crate::Args::for_test_plain_threads(vec![path.clone()], 2);
+    args.no_mmap = true;
+    crate::configure_threads(&args);
+
+    let before_mapped = crate::MAPPED.load(Ordering::Relaxed);
+    let before_streamed = crate::STREAMED.with(std::cell::Cell::get);
+    let before_buf = crate::direct::BUFFERED_HASHED.with(std::cell::Cell::get);
+    let hr = crate::hash_open_file_ex(&args, std::fs::File::open(&path).unwrap()).unwrap();
+    assert_eq!(hr.hash, blake3::convenience::hash(&initial));
+    assert_eq!(hr.bytes_hashed, initial.len() as u64);
+    assert!(!hr.cursor_moved, "parallel pread must not move shared fd cursor");
+    assert_eq!(crate::MAPPED.load(Ordering::Relaxed), before_mapped, "--no-mmap must not map");
+    assert_eq!(crate::STREAMED.with(std::cell::Cell::get), before_streamed, "warm >= 4 MiB --no-mmap must use hash_buffered, not single-thread stream");
+    assert_eq!(crate::direct::BUFFERED_HASHED.with(std::cell::Cell::get), before_buf + 1);
+    assert_eq!(crate::actual_pool_threads(), 0, "parallel buffered pread must not initialize the global thread pool");
+
+    // Growth detected at EOF probe falls back cleanly to sequential streaming to real EOF.
+    let suffix = b"GROWN_AFTER_BUFFERED_PREAD";
+    let grow_path = path.clone();
+    crate::direct::BEFORE_EOF_PROBE.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&grow_path).unwrap();
+            f.write_all(suffix).unwrap();
+            f.flush().unwrap();
+        }));
+    });
+    let hr_grown = crate::hash_open_file_ex(&args, std::fs::File::open(&path).unwrap()).unwrap();
+    crate::direct::BEFORE_EOF_PROBE.with(|slot| {
+        slot.borrow_mut().take();
+    });
+    let mut full = initial;
+    full.extend_from_slice(suffix);
+    assert_eq!(hr_grown.hash, blake3::convenience::hash(&full));
+    assert_eq!(hr_grown.bytes_hashed, full.len() as u64);
+    assert!(hr_grown.cursor_moved, "growth fallback must stream sequentially");
+    assert_eq!(crate::STREAMED.with(std::cell::Cell::get), before_streamed + 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn direct_read_workers_stop_claiming_pieces_after_error() {
     // once one worker records an error on piece 0 while 11 valid pieces
     // remain, peer workers must stop claiming remaining pieces instead of

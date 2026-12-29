@@ -529,6 +529,13 @@ pub(crate) fn hash_open_file_with_meta(args: &Args, mut file: File, fd_meta: fil
                 }
             }
             #[cfg(target_os = "linux")]
+            if map.is_none() && size < POOL_START_LEN as u64 {
+                // Single unmapped (`--no-mmap`) file in `512 KiB..4 MiB`: read
+                // directly into a size-fitted buffer instead of touching
+                // `threads()` / NUMA discovery and the `4 MiB` TLS streaming buffer.
+                return Ok(file_end::hash_small_sequential(args.mode, &mut file, (len + 1).min(SMALL_MEM_CAP + 1))?);
+            }
+            #[cfg(target_os = "linux")]
             if threads().get() == 1 {
                 drop(map);
                 if size < POOL_START_LEN as u64 {
@@ -553,19 +560,24 @@ pub(crate) fn hash_open_file_with_meta(args: &Args, mut file: File, fd_meta: fil
                 // No ring to read it through (a sandbox that refuses
                 // io_uring, a kernel without IORING_OP_READ): stream below.
             } else {
-                // A cold file of 4 MiB or more: read past the page cache,
-                // several reads at once, each thread hashing its piece
-                // (direct.rs), even when `--no-mmap` is set. Under
-                // `--num-threads`, concurrent file workers lease extra direct
+                // A file of 4 MiB or more: cold files read past the page cache
+                // (`O_DIRECT`), while warm unmapped (`--no-mmap`) files read
+                // in parallel through the page cache via `pread`, avoiding both
+                // `mmap` and the single-thread `read()` copy bottleneck. Under
+                // `--num-threads`, concurrent file workers lease extra helper
                 // threads from one shared spare permit pool so total active
                 // threads stay within `--num-threads`.
                 let want_total = if args.num_threads.is_some() { pool_threads().get() } else { threads().get() }.min(DIRECT_THREADS);
                 let permits = DirectPermits::acquire(want_total.saturating_sub(1));
                 let direct_threads = 1 + permits.extra;
-                if direct::is_for(&file, size) {
-                    let direct_res = direct::hash(args.mode, &file, len, direct_threads, &mut direct::Piece::new());
-                    drop(permits);
-                    match direct_res {
+                let mut parallel_res =
+                    if direct::is_for(&file, size) { Some(direct::hash(args.mode, &file, len, direct_threads, &mut direct::Piece::new())) } else { None };
+                if map.is_none() && size >= direct::DIRECT_MIN && matches!(parallel_res, None | Some(Err(direct::Failure::Unavailable))) {
+                    parallel_res = Some(direct::hash_buffered(args.mode, &file, len, direct_threads));
+                }
+                drop(permits);
+                if let Some(parallel_res) = parallel_res {
+                    match parallel_res {
                         Ok(h) => {
                             drop(map);
                             return Ok(HashRead { hash: h, bytes_hashed: len as u64, cursor_moved: false });
@@ -581,8 +593,6 @@ pub(crate) fn hash_open_file_with_meta(args: &Args, mut file: File, fd_meta: fil
                             }
                         }
                     }
-                } else {
-                    drop(permits);
                 }
                 if let Some(map) = map {
                     // Multi-threaded single cold file (`>= 512 KiB`): start the pool
