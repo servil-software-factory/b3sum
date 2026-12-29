@@ -449,37 +449,84 @@ pub(crate) fn check_one_checkfile(path: &Path, args: &Args, stdin_ctx: &StdinCon
             }
             saw_line = true;
 
-            let mut batch_results: Vec<Option<err::Result<blake3::Hash>>> = (0..batch_paths.len()).map(|_| None).collect();
-            hash_paths_32(args, &batch_paths, stdin_ctx, own, &mut |idx, res| {
-                batch_results[idx] = Some(res);
-                true
-            });
-
-            for entry in entries.drain(..) {
-                let ok = match entry {
-                    CheckRecord::ParseErr(e) => {
-                        let _ = out.flush();
-                        crate::eprint_line(format_args!("{NAME}: {e}"));
-                        false
+            let mut next_entry = 0usize;
+            let mut stdout_err: Option<err::Error> = None;
+            let drain_non_files = |next_entry: &mut usize, stdout_err: &mut Option<err::Error>, out: &mut OutBuf, files_failed: &mut u64| -> bool {
+                while *next_entry < entries.len() && !matches!(entries[*next_entry], CheckRecord::File(_)) {
+                    let res = match &entries[*next_entry] {
+                        CheckRecord::ParseErr(e) => {
+                            let _ = out.flush();
+                            crate::eprint_line(format_args!("{NAME}: {e}"));
+                            Ok(false)
+                        }
+                        CheckRecord::Own(parsed) => {
+                            let what = if checkfile_is_stdin { "standard input is the checkfile; it" } else { "this checkfile is a stream, and" };
+                            emit_checked_result(
+                                parsed.display_str(),
+                                parsed.expected_hash,
+                                Err(format_err!("{what} cannot also be a file to check")),
+                                args,
+                                out,
+                            )
+                        }
+                        CheckRecord::Stdin(parsed) => {
+                            let res = hash_path_hash(args, &parsed.file_path, stdin_ctx, own);
+                            emit_checked_result(parsed.display_str(), parsed.expected_hash, res, args, out)
+                        }
+                        CheckRecord::File(_) => unreachable!("loop condition excludes File"),
+                    };
+                    *next_entry += 1;
+                    match res {
+                        Ok(ok) => {
+                            if !ok {
+                                *files_failed = files_failed.saturating_add(1);
+                            }
+                        }
+                        Err(e) => {
+                            *stdout_err = Some(e);
+                            return false;
+                        }
                     }
-                    CheckRecord::Own(parsed) => {
-                        let what = if checkfile_is_stdin { "standard input is the checkfile; it" } else { "this checkfile is a stream, and" };
-                        emit_checked_result(parsed.display_str(), parsed.expected_hash, Err(format_err!("{what} cannot also be a file to check")), args, out)?
-                    }
-                    CheckRecord::Stdin(parsed) => {
-                        let res = hash_path_hash(args, &parsed.file_path, stdin_ctx, own);
-                        emit_checked_result(parsed.display_str(), parsed.expected_hash, res, args, out)?
-                    }
-                    CheckRecord::File(BatchFile { escaped_display, expected_hash, batch_idx }) => {
-                        let res = batch_results[batch_idx].take().expect("every batch path hashed");
-                        let display = escaped_display.as_deref().unwrap_or_else(|| batch_paths[batch_idx].to_str().expect("checkfile paths are valid UTF-8"));
-                        emit_checked_result(display, expected_hash, res, args, out)?
-                    }
-                };
-                if !ok {
-                    *files_failed = files_failed.saturating_add(1);
                 }
+                true
+            };
+
+            // Emit any leading non-file records (or a lone stdin batch) immediately
+            // before launching parallel workers, and stream each file verdict right
+            // inside `on_ordered` so a closed stdout cancels remaining work at once.
+            if drain_non_files(&mut next_entry, &mut stdout_err, out, files_failed) && !batch_paths.is_empty() {
+                hash_paths_32(args, &batch_paths, stdin_ctx, own, &mut |idx, res| {
+                    if !drain_non_files(&mut next_entry, &mut stdout_err, out, files_failed) {
+                        return false;
+                    }
+                    let CheckRecord::File(BatchFile { escaped_display, expected_hash, batch_idx }) = &entries[next_entry] else {
+                        unreachable!("every batch path has a matching CheckRecord::File entry");
+                    };
+                    assert_eq!(*batch_idx, idx, "check batch path index must match ordered delivery");
+                    let display = escaped_display.as_deref().unwrap_or_else(|| batch_paths[idx].to_str().expect("checkfile paths are valid UTF-8"));
+                    next_entry += 1;
+                    match emit_checked_result(display, *expected_hash, res, args, out) {
+                        Ok(ok) => {
+                            if !ok {
+                                *files_failed = files_failed.saturating_add(1);
+                            }
+                            true
+                        }
+                        Err(e) => {
+                            stdout_err = Some(e);
+                            false
+                        }
+                    }
+                });
             }
+            if stdout_err.is_none() {
+                let _ = drain_non_files(&mut next_entry, &mut stdout_err, out, files_failed);
+            }
+            if let Some(e) = stdout_err {
+                return Err(e);
+            }
+            assert_eq!(next_entry, entries.len(), "every check entry emitted");
+            entries.clear();
         }
         Ok(())
     })();

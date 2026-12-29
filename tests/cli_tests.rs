@@ -2432,3 +2432,68 @@ fn test_stdin_symlink_alias_outside_dev_proc_rejected_keyed_and_serialized() {
     assert!(lines[0].starts_with(&want_payload), "first line should hash full payload: {lines:?}");
     assert!(lines[1].starts_with(&want_empty), "second line should see EOF after serialized read: {lines:?}");
 }
+
+#[cfg(unix)]
+#[test]
+fn test_check_streams_verdicts_and_cancels_on_closed_stdout() {
+    // Streaming `--check` verdicts inside `hash_paths_32`'s `on_ordered`
+    // callback must stop hashing as soon as stdout closes, instead of waiting
+    // for all up-to-4096 entries in a batch before writing the first line.
+    blake3::initialize();
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("sample_file_with_long_name_for_32k_outbuf_flush.txt");
+    fs::write(&sample, b"hello").unwrap();
+    let sample_hex = blake3::convenience::hash(b"hello").to_hex().to_string();
+
+    let fifo = dir.path().join("blocking.fifo");
+    let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0, "mkfifo failed");
+
+    let manifest_path = dir.path().join("manifest.b3");
+    let mut manifest = String::new();
+    // 1000 entries × ~70 B (`<path>: OK\n`) > 64 KiB, well past OutBuf's 32 KiB
+    // flush threshold yet all inside a single 4096-entry check batch.
+    for _ in 0..1000 {
+        manifest.push_str(&format!("{sample_hex}  {}\n", sample.display()));
+    }
+    manifest.push_str(&format!("{sample_hex}  {}\n", fifo.display()));
+    fs::write(&manifest_path, &manifest).unwrap();
+
+    let mut child = std::process::Command::new(b3sum_exe())
+        .args(["--check", "--num-threads", "1", manifest_path.to_str().unwrap()])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    // Close our read end of stdout immediately so the first 32 KiB OutBuf flush
+    // triggers EPIPE/broken pipe and cancels the batch before reaching `fifo`.
+    drop(child.stdout.take());
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("b3sum --check buffered the whole batch and hung on the trailing FIFO after stdout closed");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert!(!status.success(), "closed stdout must not exit 0, got {status:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_outboard_non_directory_escapes_terminal_hazards() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("a.txt");
+    fs::write(&sample, b"abc").unwrap();
+    let hostile_out = dir.path().join("bad\x1b[31m_dir");
+    let out = std::process::Command::new(b3sum_exe()).args(["--outboard", hostile_out.to_str().unwrap(), sample.to_str().unwrap()]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(!out.stderr.contains(&0x1b), "raw ESC byte leaked to stderr in --outboard dir diagnostic: {:?}", String::from_utf8_lossy(&out.stderr));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("\\x1b"), "expected escaped ESC in stderr, got: {stderr:?}");
+}

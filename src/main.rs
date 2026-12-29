@@ -926,15 +926,14 @@ impl Drop for FileThreadsGuard {
     }
 }
 
-/// Shared lease of extra helper threads for `direct::hash` under strict
-/// `--num-threads` budgeting, serialized atomically with pool initialization.
-#[cfg(any(target_os = "linux", target_os = "windows", test))]
+/// Shared lease of extra helper threads for `direct::hash` and streaming
+/// overlap readers under strict `--num-threads` budgeting, serialized
+/// atomically with pool initialization.
 pub(crate) struct DirectPermits {
     pub(crate) extra: usize,
     leased: bool,
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows", test))]
 impl DirectPermits {
     pub(crate) fn acquire(want_extra: usize) -> Self {
         if want_extra == 0 {
@@ -954,7 +953,6 @@ impl DirectPermits {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows", test))]
 impl Drop for DirectPermits {
     fn drop(&mut self) {
         if self.leased && self.extra > 0 {
@@ -1046,75 +1044,70 @@ pub(crate) fn update_from_counted(hasher: &mut blake3::convenience::Hasher, mut 
     STREAMED.with(|streamed| streamed.set(streamed.get() + 1));
     BUFFERS.with_borrow_mut(|bufs| {
         let first = &mut bufs.first;
-        let (mut len, mut eof) = fill(&mut reader, first)?;
+        let (mut len, eof) = fill(&mut reader, first)?;
         let mut total = len as u64;
         if eof {
             update(hasher, &first[..len]);
             return Ok(total);
         }
-        if threads().get() == 1 {
-            loop {
-                update(hasher, &first[..len]);
-                if eof {
-                    return Ok(total);
+        // Only spawn an overlapped reader thread when the global thread budget
+        // grants an extra thread permit; otherwise stay single-threaded without
+        // allocating a second 4 MiB TLS buffer.
+        let permit = DirectPermits::acquire(usize::from(threads().get() > 1));
+        if permit.extra == 1 {
+            let second = bufs.second.get_or_insert_with(|| vec![0; STREAM_PIECE]);
+            let spawned = std::thread::scope(|scope| {
+                let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<&mut [u8]>(1);
+                let (full_tx, full_rx) = std::sync::mpsc::sync_channel::<(&mut [u8], io::Result<(usize, bool)>)>(1);
+                let reader_ref = &mut reader;
+                if std::thread::Builder::new()
+                    .spawn_scoped(scope, move || {
+                        for buffer in free_rx {
+                            let read = fill(reader_ref, buffer);
+                            let last = !matches!(read, Ok((_, false)));
+                            if full_tx.send((buffer, read)).is_err() || last {
+                                break;
+                            }
+                        }
+                    })
+                    .is_err()
+                {
+                    return None;
                 }
-                let next = fill(&mut reader, first)?;
-                len = next.0;
-                eof = next.1;
-                total += len as u64;
+                free_tx.send(&mut second[..]).expect("the reader waits for a buffer");
+                let mut current: &mut [u8] = &mut first[..];
+                let mut cur_len = len;
+                loop {
+                    update(hasher, &current[..cur_len]);
+                    let (next, read) = full_rx.recv().expect("the reader sends every piece");
+                    let (next_len, next_eof) = match read {
+                        Ok(v) => v,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    total += next_len as u64;
+                    if next_eof {
+                        update(hasher, &next[..next_len]);
+                        return Some(Ok(total));
+                    }
+                    free_tx.send(current).expect("the reader waits for a buffer");
+                    current = next;
+                    cur_len = next_len;
+                }
+            });
+            if let Some(res) = spawned {
+                return res;
             }
         }
-        let second = bufs.second.get_or_insert_with(|| vec![0; STREAM_PIECE]);
-        let spawned = std::thread::scope(|scope| {
-            let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<&mut [u8]>(1);
-            let (full_tx, full_rx) = std::sync::mpsc::sync_channel::<(&mut [u8], io::Result<(usize, bool)>)>(1);
-            let reader_ref = &mut reader;
-            if std::thread::Builder::new()
-                .spawn_scoped(scope, move || {
-                    for buffer in free_rx {
-                        let read = fill(reader_ref, buffer);
-                        let last = !matches!(read, Ok((_, false)));
-                        if full_tx.send((buffer, read)).is_err() || last {
-                            break;
-                        }
-                    }
-                })
-                .is_err()
-            {
-                return None;
+        drop(permit);
+        loop {
+            update(hasher, &first[..len]);
+            let (next_len, next_eof) = fill(&mut reader, first)?;
+            total += next_len as u64;
+            if next_eof {
+                update(hasher, &first[..next_len]);
+                return Ok(total);
             }
-            free_tx.send(&mut second[..]).expect("the reader waits for a buffer");
-            let mut current: &mut [u8] = &mut first[..];
-            let mut cur_len = len;
-            loop {
-                update(hasher, &current[..cur_len]);
-                let (next, read) = full_rx.recv().expect("the reader sends every piece");
-                let (next_len, next_eof) = match read {
-                    Ok(v) => v,
-                    Err(e) => return Some(Err(e)),
-                };
-                total += next_len as u64;
-                if next_eof {
-                    update(hasher, &next[..next_len]);
-                    return Some(Ok(total));
-                }
-                free_tx.send(current).expect("the reader waits for a buffer");
-                current = next;
-                cur_len = next_len;
-            }
-        });
-        match spawned {
-            Some(res) => res,
-            None => loop {
-                update(hasher, &first[..len]);
-                let (next_len, next_eof) = fill(&mut reader, first)?;
-                total += next_len as u64;
-                if next_eof {
-                    update(hasher, &first[..next_len]);
-                    return Ok(total);
-                }
-                len = next_len;
-            },
+            len = next_len;
         }
     })
 }
@@ -1335,7 +1328,8 @@ const OUTBOARD_WRITERS: usize = 2;
 fn report_failure(path: &Path, err: impl core::fmt::Display, out: &mut OutBuf, failed: &mut u64) -> bool {
     *failed = failed.saturating_add(1);
     let _ = out.flush();
-    eprintln_safe!("{}: {}: {}", NAME, sanitize_diag_path(path), err);
+    let msg = err.to_string();
+    eprintln_safe!("{}: {}: {}", NAME, sanitize_diag_path(path), output::sanitize_diag_str(&msg));
     !out.is_poisoned()
 }
 
@@ -1400,7 +1394,7 @@ fn outboard_inputs(args: &Args, dir: &Path, stdin_ctx: &StdinContext, out: &mut 
     // Before any file is hashed: a run of short files alone would write
     // nothing, and say nothing of a directory that is not there.
     if !dir.is_dir() {
-        eprintln_safe!("{}: {}: not a directory", NAME, dir.to_string_lossy());
+        eprintln_safe!("{}: {}: not a directory", NAME, sanitize_diag_path(dir));
         return paths.len().max(1) as u64;
     }
     // Single operand, interactive terminal, or repeated stdin aliases: run
@@ -1429,110 +1423,104 @@ fn outboard_inputs(args: &Args, dir: &Path, stdin_ctx: &StdinContext, out: &mut 
     let (made, spare) = (Mutex::new(made), Mutex::new(spare));
     let mut failed = 0u64;
     let mut fallback_sequential = false;
-    std::thread::scope(|scope| {
-        let mut spawned_writers = 0usize;
-        for _ in 0..OUTBOARD_WRITERS {
-            let done_tx = done_tx.clone();
-            let to_workers = to_workers.clone();
-            let made = &made;
-            let canceled = &canceled;
-            if std::thread::Builder::new()
-                .spawn_scoped(scope, move || {
-                    loop {
-                        let next_item = made.lock().unwrap().recv();
-                        let Ok((i, hash, nodes)) = next_item else { break };
-                        if canceled.load(Ordering::Relaxed) {
-                            let _ = to_workers.send(nodes);
-                            continue;
-                        }
-                        let res = outboard::write_in(dir, &hash, &nodes).map(|()| hash).map_err(Into::into);
-                        let _ = to_workers.send(nodes);
-                        let _ = done_tx.send((i, res));
-                    }
-                })
-                .is_ok()
-            {
-                spawned_writers += 1;
-            } else {
-                break;
-            }
-        }
-        let mut spawned_workers = 0usize;
-        if spawned_writers > 0 {
-            for _ in 0..workers {
-                let to_writers = to_writers.clone();
+    {
+        let _file_guard = args.num_threads.map(|_| FileThreadsGuard::enter(workers));
+        std::thread::scope(|scope| {
+            let mut spawned_writers = 0usize;
+            for _ in 0..OUTBOARD_WRITERS {
                 let done_tx = done_tx.clone();
-                let next = &next;
-                let spare = &spare;
+                let to_workers = to_workers.clone();
+                let made = &made;
                 let canceled = &canceled;
                 if std::thread::Builder::new()
                     .spawn_scoped(scope, move || {
-                        let mut rooms = outboard::Rooms::new();
-                        let mut nodes = Vec::new();
                         loop {
+                            let next_item = made.lock().unwrap().recv();
+                            let Ok((i, hash, nodes)) = next_item else { break };
                             if canceled.load(Ordering::Relaxed) {
-                                break;
+                                let _ = to_workers.send(nodes);
+                                continue;
                             }
-                            let i = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(path) = paths.get(i) else { break };
-                            nodes.clear();
-                            let hashed = outboard_of(args, path, stdin_ctx, Some(in_a_file), &mut rooms, &mut nodes);
-                            if canceled.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            // An empty outboard (a file of one chunk group or less) is no
-                            // file: there is nothing in it to read, and creating a file
-                            // costs more than hashing a short one.
-                            if let Ok(hash) = &hashed
-                                && !nodes.is_empty()
-                            {
-                                let _ = to_writers.send((i, *hash, core::mem::take(&mut nodes)));
-                                nodes = spare.lock().unwrap().try_recv().unwrap_or_default();
-                            } else if done_tx.send((i, hashed)).is_err() {
-                                break;
-                            }
+                            let res = outboard::write_in(dir, &hash, &nodes).map(|()| hash).map_err(Into::into);
+                            let _ = to_workers.send(nodes);
+                            let _ = done_tx.send((i, res));
                         }
                     })
                     .is_ok()
                 {
-                    spawned_workers += 1;
+                    spawned_writers += 1;
                 } else {
                     break;
                 }
             }
-        }
-        drop(to_writers);
-        drop(done_tx);
-
-        if spawned_writers == 0 || spawned_workers == 0 {
-            fallback_sequential = true;
-            return;
-        }
-
-        let mut collector = OrderedCollector::new(paths.len());
-        let mut on_ordered = emit_ordered(args, out, &mut failed, print_hash_output);
-        while let Ok((i, res)) = done_rx.recv() {
-            if !collector.insert_and_drain(i, res, &mut on_ordered, || {
-                canceled.store(true, Ordering::Relaxed);
-                next.fetch_max(paths.len(), Ordering::SeqCst);
-            }) {
-                break;
+            let mut spawned_workers = 0usize;
+            if spawned_writers > 0 {
+                for _ in 0..workers {
+                    let to_writers = to_writers.clone();
+                    let done_tx = done_tx.clone();
+                    let next = &next;
+                    let spare = &spare;
+                    let canceled = &canceled;
+                    if std::thread::Builder::new()
+                        .spawn_scoped(scope, move || {
+                            let mut rooms = outboard::Rooms::new();
+                            let mut nodes = Vec::new();
+                            loop {
+                                if canceled.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                let i = next.fetch_add(1, Ordering::Relaxed);
+                                let Some(path) = paths.get(i) else { break };
+                                nodes.clear();
+                                let hashed = outboard_of(args, path, stdin_ctx, Some(in_a_file), &mut rooms, &mut nodes);
+                                if canceled.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                // An empty outboard (a file of one chunk group or less) is no
+                                // file: there is nothing in it to read, and creating a file
+                                // costs more than hashing a short one.
+                                if let Ok(hash) = &hashed
+                                    && !nodes.is_empty()
+                                {
+                                    let _ = to_writers.send((i, *hash, core::mem::take(&mut nodes)));
+                                    nodes = spare.lock().unwrap().try_recv().unwrap_or_default();
+                                } else if done_tx.send((i, hashed)).is_err() {
+                                    break;
+                                }
+                            }
+                        })
+                        .is_ok()
+                    {
+                        spawned_workers += 1;
+                    } else {
+                        break;
+                    }
+                }
             }
-        }
-        drop(done_rx);
-        collector.finish("outboard collector");
-    });
-    if fallback_sequential {
-        let mut rooms = outboard::Rooms::new();
-        let mut nodes = Vec::new();
-        return run_sequential(paths, out, |path, out| {
-            nodes.clear();
-            let hash = outboard_of(args, path, stdin_ctx, Some(1), &mut rooms, &mut nodes)?;
-            if !nodes.is_empty() {
-                outboard::write_in(dir, &hash, &nodes)?;
+            drop(to_writers);
+            drop(done_tx);
+
+            if spawned_writers == 0 || spawned_workers == 0 {
+                fallback_sequential = true;
+                return;
             }
-            print_hash_output(hash, path, args, out)
+
+            let mut collector = OrderedCollector::new(paths.len());
+            let mut on_ordered = emit_ordered(args, out, &mut failed, print_hash_output);
+            while let Ok((i, res)) = done_rx.recv() {
+                if !collector.insert_and_drain(i, res, &mut on_ordered, || {
+                    canceled.store(true, Ordering::Relaxed);
+                    next.fetch_max(paths.len(), Ordering::SeqCst);
+                }) {
+                    break;
+                }
+            }
+            drop(done_rx);
+            collector.finish("outboard collector");
         });
+    }
+    if fallback_sequential {
+        return run_outboard_sequential(args, dir, stdin_ctx, Some(1), out);
     }
     failed
 }
