@@ -21,14 +21,13 @@
 
 use crate::Args;
 use crate::file_end::{self, CacheRead, InputRole, SMALL_MEM_CAP, StdinContext, StreamId};
-use crate::uring::{IoUringCqe, Uring};
+use crate::uring::{AbortIfInFlight, Uring};
 use blake3::throughput::{Block, Blocks, Event, Limits, Message, Pipeline, ROOM_LEN, Room, block_on};
 use core::cell::Cell;
 use core::future::Future;
 use core::mem::MaybeUninit;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
-use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
@@ -48,7 +47,6 @@ const SLOTS_PER_RING_MULTI: usize = 48;
 const SLOTS_PER_RING_SINGLE: usize = 64;
 const LARGE_WINDOW: usize = 64;
 const MAX_FILE_ROOMS: u64 = 48;
-const USER_LARGE_BIT: u64 = 1 << 63;
 
 pub(crate) fn applies_to_paths(args: &Args, paths: &[PathBuf], stdin_ctx: &StdinContext) -> bool {
     args.is_standard_32()
@@ -62,16 +60,9 @@ enum RingStream {
     Err(io::Error),
 }
 
-fn stream_through_pipe(
-    ring: &mut Uring,
-    deferred_cqes: &mut VecDeque<IoUringCqe>,
-    pipe: &mut Pipeline<usize, ()>,
-    tag: usize,
-    fd: RawFd,
-    hint_size: u64,
-) -> RingStream {
+fn stream_through_pipe(ring: &mut Uring, pipe: &mut Pipeline<usize, ()>, tag: usize, fd: RawFd, hint_size: u64) -> RingStream {
     let mut msg = block_on(pipe.message(tag, Some(hint_size)));
-    let (res, committed_any) = stream_fd_into_rooms(ring, deferred_cqes, pipe, &mut msg, fd, hint_size);
+    let (res, committed_any) = stream_fd_into_rooms(ring, pipe, &mut msg, fd, hint_size);
     match res {
         Ok(committed_bytes) => {
             pipe.end(msg);
@@ -106,8 +97,7 @@ pub(crate) fn hash_single_cold_large_file_1t(args: &Args, file: &File, hint_size
     let mut ring = Uring::acquire(RING_ENTRIES).ok()?;
     crate::init_pool_once(1);
     let mut pipe = Pipeline::<usize, ()>::new(args.mode, Limits { messages: 2, rooms: LARGE_WINDOW });
-    let mut deferred_cqes = VecDeque::new();
-    let out = match stream_through_pipe(&mut ring, &mut deferred_cqes, &mut pipe, 0, file.as_raw_fd(), hint_size) {
+    let out = match stream_through_pipe(&mut ring, &mut pipe, 0, file.as_raw_fd(), hint_size) {
         RingStream::Hashed(hash, bytes) => Some(Ok((hash, bytes))),
         RingStream::Fallback { .. } => None,
         RingStream::Err(e) => Some(Err(e)),
@@ -186,27 +176,7 @@ fn pread_fill_rest(fd: RawFd, mut dst: &mut [u8], mut offset: u64) -> io::Result
     Ok(total)
 }
 
-/// Unwind safety guard: declared *after* `window` in `stream_fd_into_rooms`
-/// so that in unwind-enabled builds any unexpected panic aborts BEFORE
-/// `window` drops a `Reading(Room)` whose buffer the kernel may still write.
-struct AbortIfInFlight<'a>(&'a Cell<usize>);
-
-impl Drop for AbortIfInFlight<'_> {
-    fn drop(&mut self) {
-        if self.0.get() != 0 {
-            std::process::abort();
-        }
-    }
-}
-
-fn stream_fd_into_rooms(
-    ring: &mut Uring,
-    deferred_small_cqes: &mut VecDeque<IoUringCqe>,
-    pipe: &mut Pipeline<usize, ()>,
-    msg: &mut Message,
-    fd: RawFd,
-    hint_size: u64,
-) -> (io::Result<u64>, bool) {
+fn stream_fd_into_rooms(ring: &mut Uring, pipe: &mut Pipeline<usize, ()>, msg: &mut Message, fd: RawFd, hint_size: u64) -> (io::Result<u64>, bool) {
     let in_flight_uring = Cell::new(0usize);
     let mut window: [Option<WindowSlot>; LARGE_WINDOW] = [const { None }; LARGE_WINDOW];
     let _unwind_guard = AbortIfInFlight(&in_flight_uring);
@@ -237,12 +207,11 @@ fn stream_fd_into_rooms(
                 }
             };
             let off = next_issue_seq * (ROOM_LEN as u64);
-            let user_data = USER_LARGE_BIT | next_issue_seq;
             // Sound: the read's buffer stays where it is, written by no one
             // else, until its completion is reaped: the room sits in `window`
             // as Reading until then, and `_unwind_guard` aborts before `window`
             // drops if anything unwinds while a read is in flight.
-            let ok = unsafe { ring.push_read(fd, room.bytes_mut().as_mut_ptr(), ROOM_LEN, off, user_data) };
+            let ok = unsafe { ring.push_read(fd, room.bytes_mut().as_mut_ptr(), ROOM_LEN, off, next_issue_seq) };
             // In every build: a read the full ring did not take would be
             // counted in flight and waited for without end.
             assert!(ok, "the ring has room for every read in flight");
@@ -259,11 +228,7 @@ fn stream_fd_into_rooms(
         }
 
         while let Some(cqe) = ring.pop_cqe() {
-            if (cqe.user_data & USER_LARGE_BIT) == 0 {
-                deferred_small_cqes.push_back(cqe);
-                continue;
-            }
-            let seq = cqe.user_data & !USER_LARGE_BIT;
+            let seq = cqe.user_data;
             let idx = (seq as usize) % LARGE_WINDOW;
             let Some(WindowSlot::Reading(mut room)) = window[idx].take() else {
                 unreachable!("large CQE without Reading room");
@@ -279,7 +244,7 @@ fn stream_fd_into_rooms(
                     }
                     // Sound: as the first read of this room, above; it goes
                     // back into `window`.
-                    let ok = unsafe { ring.push_read(fd, room.bytes_mut().as_mut_ptr(), ROOM_LEN, off, USER_LARGE_BIT | seq) };
+                    let ok = unsafe { ring.push_read(fd, room.bytes_mut().as_mut_ptr(), ROOM_LEN, off, seq) };
                     assert!(ok, "the ring has room for every read in flight");
                     window[idx] = Some(WindowSlot::Reading(room));
                     in_flight_uring.set(in_flight_uring.get() + 1);
@@ -351,7 +316,7 @@ fn stream_fd_into_rooms(
             break Ok(committed_bytes);
         }
     };
-    wait_out_large_reads(ring, deferred_small_cqes, &mut window, &in_flight_uring);
+    wait_out_large_reads(ring, &mut window, &in_flight_uring);
     (res, committed_bytes != 0)
 }
 
@@ -361,20 +326,11 @@ fn stream_fd_into_rooms(
 /// (The error's way out once looped without entering, and with
 /// `IORING_SETUP_DEFER_TASKRUN` no completion arrives unless the thread
 /// enters: it spun for ever. BLAKE3 #437.)
-fn wait_out_large_reads(
-    ring: &mut Uring,
-    deferred_small_cqes: &mut VecDeque<IoUringCqe>,
-    window: &mut [Option<WindowSlot>; LARGE_WINDOW],
-    in_flight: &Cell<usize>,
-) {
+fn wait_out_large_reads(ring: &mut Uring, window: &mut [Option<WindowSlot>; LARGE_WINDOW], in_flight: &Cell<usize>) {
     while in_flight.get() > 0 {
         ring.submit_and_wait(1);
         while let Some(cqe) = ring.pop_cqe() {
-            if (cqe.user_data & USER_LARGE_BIT) == 0 {
-                deferred_small_cqes.push_back(cqe);
-                continue;
-            }
-            let seq = cqe.user_data & !USER_LARGE_BIT;
+            let seq = cqe.user_data;
             let _ = window[(seq as usize) % LARGE_WINDOW].take();
             in_flight.set(in_flight.get() - 1);
         }
@@ -412,31 +368,22 @@ struct WarmBatch {
     len: usize,
 }
 
+enum SmallProbe {
+    /// Cached EOF committed straight into `WarmBatch` (and flushed if full).
+    Committed,
+    /// Non-seekable descriptor with zero bytes read; hand off to generic reader.
+    NonSeekableEmpty,
+    /// Partial prefix (possibly 0 bytes) copied into `partial_out`; finish via cold ring or sync read.
+    NeedFinish,
+}
+
 impl WarmBatch {
     fn new() -> Self {
         Self { arena: None, entries: [(0, 0); WARM_BATCH_SLOTS], len: 0 }
     }
 
     #[inline]
-    fn has_arena(&self) -> bool {
-        self.arena.is_some()
-    }
-
-    /// Borrow the next free arena slot for a direct read into `WarmBatch`.
-    #[inline]
-    fn next_slot_mut(&mut self) -> (usize, &mut [MaybeUninit<u8>]) {
-        let slot = self.len;
-        (slot, self.slot_bytes_mut(slot))
-    }
-
-    /// Register `byte_len` initialized bytes written into `slot`, flushing when
-    /// full.
-    ///
-    /// # Safety
-    /// The caller must have initialized at least the first `byte_len` bytes of
-    /// `slot` (obtained from [`Self::next_slot_mut`]) before calling.
-    #[inline]
-    unsafe fn commit_slot(&mut self, slot: usize, file_idx: usize, byte_len: usize, mode: blake3::Mode<'_>, sink: &mut Sink<'_>) {
+    fn commit_initialized_slot(&mut self, slot: usize, file_idx: usize, byte_len: usize, mode: blake3::Mode<'_>, sink: &mut Sink<'_>) {
         assert_eq!(slot, self.len, "warm batch slot committed out of order");
         assert!(byte_len <= WARM_SLOT_BLOCKS * 64, "warm batch slot length fits slot");
         self.entries[slot] = (file_idx, byte_len);
@@ -458,6 +405,39 @@ impl WarmBatch {
         unsafe { core::slice::from_raw_parts_mut(blocks.as_mut_ptr().cast::<MaybeUninit<u8>>(), WARM_SLOT_BLOCKS * 64) }
     }
 
+    /// Probe a small (`<= 16 KiB`) regular file directly into the next
+    /// `WarmBatch` arena slot. On cached EOF, commits in place without copying;
+    /// on partial/uncached reads, copies the initialized prefix into
+    /// `partial_out` so callers can pass `partial_out` to `ColdRingState`
+    /// without aliasing the arena.
+    fn try_probe_cached(
+        &mut self,
+        file_idx: usize,
+        fd: RawFd,
+        mode: blake3::Mode<'_>,
+        sink: &mut Sink<'_>,
+        partial_out: &mut Vec<u8>,
+    ) -> io::Result<SmallProbe> {
+        let slot = self.len;
+        let dst = self.slot_bytes_mut(slot);
+        match try_pread_cached(fd, dst, 0)? {
+            CacheRead::Eof(n) => {
+                self.commit_initialized_slot(slot, file_idx, n, mode, sink);
+                Ok(SmallProbe::Committed)
+            }
+            CacheRead::NonSeekable(0) => Ok(SmallProbe::NonSeekableEmpty),
+            CacheRead::NeedMore(partial_at) | CacheRead::NonSeekable(partial_at) => {
+                partial_out.clear();
+                if partial_at > 0 {
+                    // Sound: `try_pread_cached` initialized `dst[..partial_at]`.
+                    let init = unsafe { core::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), partial_at) };
+                    partial_out.extend_from_slice(init);
+                }
+                Ok(SmallProbe::NeedFinish)
+            }
+        }
+    }
+
     #[inline]
     fn push_slice(&mut self, file_idx: usize, src: &[u8], mode: blake3::Mode<'_>, sink: &mut Sink<'_>) {
         // In every build: the copy below is into the slot. A file can have
@@ -465,14 +445,14 @@ impl WarmBatch {
         // further than the slot.
         let byte_len = src.len();
         assert!(byte_len <= WARM_SLOT_BLOCKS * 64, "a batched file fits its slot");
-        let (slot, dst) = self.next_slot_mut();
+        let slot = self.len;
+        let dst = self.slot_bytes_mut(slot);
         if byte_len > 0 {
             // Sound: `src` is `&[u8]` of `byte_len` initialized bytes and `dst`
             // is a disjoint `&mut [MaybeUninit<u8>]` of at least `byte_len`.
             unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<u8>(), byte_len) };
         }
-        // Sound: the copy above initialized the first `byte_len` bytes of `slot`.
-        unsafe { self.commit_slot(slot, file_idx, byte_len, mode, sink) };
+        self.commit_initialized_slot(slot, file_idx, byte_len, mode, sink);
     }
 
     fn flush(&mut self, mode: blake3::Mode<'_>, sink: &mut Sink<'_>) {
@@ -545,6 +525,8 @@ static DIRECT_MULTI_LAST_THREADS: AtomicUsize = AtomicUsize::new(0);
 static WARM_PIPE_COMPLETED: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 static FILES_CLAIMED: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static COLD_LARGE_PIPE_USED: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(test)]
 pub(crate) fn force_miss() -> bool {
@@ -694,7 +676,6 @@ struct ColdRingState {
     slots: Vec<Option<SmallSlot>>,
     free_slot_ids: Vec<usize>,
     free_bufs: Vec<Vec<u8>>,
-    deferred_cqes: VecDeque<IoUringCqe>,
     ring_in_flight: usize,
 }
 
@@ -707,7 +688,6 @@ impl ColdRingState {
             slots: (0..max_slots).map(|_| None).collect(),
             free_slot_ids: (0..max_slots).rev().collect(),
             free_bufs: Vec::with_capacity(max_slots),
-            deferred_cqes: VecDeque::new(),
             ring_in_flight: 0,
         })
     }
@@ -764,23 +744,14 @@ impl ColdRingState {
     }
 
     fn step_ring(&mut self, wait: bool, args: &Args, warm_batch: &mut WarmBatch, sink: &mut Sink<'_>) {
-        if self.deferred_cqes.is_empty() {
-            let min_wait = if wait && self.ring_in_flight > 0 { 1 } else { 0 };
-            if min_wait == 0 && self.ring.unsubmitted() == 0 {
-                return;
-            }
-            self.ring.submit_and_wait(min_wait);
+        let min_wait = if wait && self.ring_in_flight > 0 { 1 } else { 0 };
+        if min_wait == 0 && self.ring.unsubmitted() == 0 {
+            return;
         }
+        self.ring.submit_and_wait(min_wait);
 
         let mode = args.mode;
-        loop {
-            let cqe = match self.deferred_cqes.pop_front() {
-                Some(c) => c,
-                None => match self.ring.pop_cqe() {
-                    Some(c) => c,
-                    None => break,
-                },
-            };
+        while let Some(cqe) = self.ring.pop_cqe() {
             let slot_id = usize::try_from(cqe.user_data).expect("64-bit target");
             let mut st = self.slots[slot_id].take().expect("active SmallSlot");
             self.ring_in_flight -= 1;
@@ -847,10 +818,14 @@ impl ColdRingState {
         }
     }
 
-    fn finish(mut self, args: &Args, warm_batch: &mut WarmBatch, sink: &mut Sink<'_>) {
-        while self.ring_in_flight > 0 || !self.deferred_cqes.is_empty() {
+    fn drain_small(&mut self, args: &Args, warm_batch: &mut WarmBatch, sink: &mut Sink<'_>) {
+        while self.ring_in_flight > 0 {
             self.step_ring(true, args, warm_batch, sink);
         }
+    }
+
+    fn finish(mut self, args: &Args, warm_batch: &mut WarmBatch, sink: &mut Sink<'_>) {
+        self.drain_small(args, warm_batch, sink);
         drop(self.cold_large_pipe);
         self.ring.release();
     }
@@ -985,7 +960,6 @@ fn run_hybrid_worker(
     let mut warm_pipe: Option<WarmLargePipe> = None;
     let mut cold = ColdRing::Untried;
     let mut direct_piece: Option<crate::direct::Piece> = None;
-    let mut probe_stack: [MaybeUninit<u8>; WARM_SLOT_BLOCKS * 64] = [MaybeUninit::uninit(); WARM_SLOT_BLOCKS * 64];
     let mut sink = Sink { done, open: true };
 
     'files: while sink.open {
@@ -1070,53 +1044,22 @@ fn run_hybrid_worker(
         // 1. Small files `<= 16 KiB` before `cold` is active:
         if size <= WARM_BATCH_MAX_FILE as u64 {
             let hint = usize::try_from(size).expect("size <= WARM_BATCH_MAX_FILE");
-            let in_arena = warm_batch.has_arena();
-            let (direct_slot, probe_res) = if in_arena {
-                let (slot, dst) = warm_batch.next_slot_mut();
-                let res = try_pread_cached(file.as_raw_fd(), dst, 0);
-                // If we got a partial prefix into the arena slot, copy it into
-                // `probe_stack` before releasing the borrow on `warm_batch` so
-                // `cold.queue_file(..., &mut warm_batch,...)` never aliases
-                // the arena.
-                if let Ok(CacheRead::NeedMore(partial_at) | CacheRead::NonSeekable(partial_at)) = res
-                    && partial_at > 0
-                {
-                    probe_stack[..partial_at].copy_from_slice(&dst[..partial_at]);
-                }
-                (Some(slot), res)
-            } else {
-                (None, try_pread_cached(file.as_raw_fd(), &mut probe_stack[..], 0))
-            };
-
-            match probe_res {
-                Ok(CacheRead::Eof(n)) => {
+            match warm_batch.try_probe_cached(i, file.as_raw_fd(), args.mode, &mut sink, &mut medium_buf) {
+                Ok(SmallProbe::Committed) => {
                     drop(file);
-                    if let Some(slot) = direct_slot {
-                        // Sound: `try_pread_cached` returned `Eof(n)`, initializing
-                        // the first `n` bytes of `slot`'s direct arena slice.
-                        unsafe { warm_batch.commit_slot(slot, i, n, args.mode, &mut sink) };
-                    } else {
-                        // Sound: `try_pread_cached` initialized `probe_stack[..n]`.
-                        let bytes = unsafe { core::slice::from_raw_parts(probe_stack.as_ptr().cast::<u8>(), n) };
-                        warm_batch.push_slice(i, bytes, args.mode, &mut sink);
-                    }
                     continue;
                 }
-                Ok(CacheRead::NonSeekable(0)) => {
+                Ok(SmallProbe::NonSeekableEmpty) => {
                     sink.put(i, crate::hash_open_file_with_meta(args, file, meta).map(|hr| hr.hash));
                     continue;
                 }
-                Ok(CacheRead::NeedMore(partial_at) | CacheRead::NonSeekable(partial_at)) => {
-                    // Sound: either `try_pread_cached` wrote `probe_stack[..partial_at]`
-                    // directly, or we copied `dst[..partial_at]` into `probe_stack`
-                    // immediately above; `probe_stack` is disjoint from `warm_batch`.
-                    let partial_slice = unsafe { core::slice::from_raw_parts(probe_stack.as_ptr().cast::<u8>(), partial_at) };
+                Ok(SmallProbe::NeedFinish) => {
                     if let Some(c) = cold.get_or_init(max_slots) {
-                        c.queue_file(i, file, hint, Some(partial_slice), args, &mut warm_batch, &mut sink);
+                        c.queue_file(i, file, hint, Some(&medium_buf), args, &mut warm_batch, &mut sink);
+                        medium_buf.clear();
                     } else {
-                        let mut buf = Vec::new();
-                        buffer_with_start(&mut buf, hint, Some(partial_slice));
-                        let res = finish_sync_hash(args.mode, &mut file, &mut buf).map_err(Into::into);
+                        let res = finish_sync_hash(args.mode, &mut file, &mut medium_buf).map_err(Into::into);
+                        medium_buf.clear();
                         sink.put(i, res);
                     }
                     continue;
@@ -1192,18 +1135,20 @@ fn run_hybrid_worker(
                 wp.submit_owned(i, size, map, &mut sink);
                 continue;
             }
+            drop(map);
+            mapped_cold = size >= COLD_RING_MAX_FILE;
+        }
 
-            // Cold `512 KiB..4 MiB`: queue into `ColdRingState` sliding window if possible!
-            if size < COLD_RING_MAX_FILE {
-                drop(map);
-                if let Some(c) = cold.get_or_init(max_slots) {
-                    c.queue_file(i, file, usize::try_from(size).expect("size < COLD_RING_MAX_FILE"), None, args, &mut warm_batch, &mut sink);
-                    continue;
-                }
+        // Cold or unmapped (`--no-mmap`) `512 KiB..4 MiB`: queue into
+        // `ColdRingState` sliding window (or stream synchronously if `io_uring`
+        // is unavailable) rather than falling into the `>= 4 MiB` large pipe.
+        if size < COLD_RING_MAX_FILE {
+            if let Some(c) = cold.get_or_init(max_slots) {
+                c.queue_file(i, file, usize::try_from(size).expect("size < COLD_RING_MAX_FILE"), None, args, &mut warm_batch, &mut sink);
             } else {
-                drop(map);
-                mapped_cold = true;
+                sink.put(i, crate::hash_open_file_with_meta(args, file, meta).map(|hr| hr.hash));
             }
+            continue;
         }
 
         // Cold `>= 32 MiB` when this worker can lease at least 4 direct-I/O
@@ -1259,9 +1204,18 @@ fn run_hybrid_worker(
         let cold_pool_workers = if args.num_threads.is_some() { crate::pool_threads().get() } else { total_threads.min(COLD_RING_MAX_POOL_WORKERS) };
         let use_cold_ring = cold_pool_workers > 1 || crate::actual_pool_threads() != 0;
         let ring_outcome = if use_cold_ring && let Some(c) = cold.get_or_init(max_slots) {
+            // Drain any in-flight `< 4 MiB` reads before reusing the ring for a
+            // large file so small and large CQEs never share or multiplex the ring.
+            c.drain_small(args, &mut warm_batch, &mut sink);
+            if !sink.open {
+                break 'files;
+            }
+            assert_eq!(c.ring_in_flight, 0, "small ring reads drained before large stream");
+            #[cfg(test)]
+            COLD_LARGE_PIPE_USED.fetch_add(1, Ordering::Relaxed);
             crate::init_pool_once(cold_pool_workers);
             let cpipe = c.cold_large_pipe.get_or_insert_with(|| Pipeline::<usize, ()>::new(args.mode, Limits { messages: 2, rooms: LARGE_WINDOW }));
-            stream_through_pipe(&mut c.ring, &mut c.deferred_cqes, cpipe, i, file.as_raw_fd(), size)
+            stream_through_pipe(&mut c.ring, cpipe, i, file.as_raw_fd(), size)
         } else {
             RingStream::Fallback { disable_ring: false }
         };
@@ -1357,7 +1311,7 @@ mod test {
         }
 
         let mut wb = super::WarmBatch::new();
-        assert!(!wb.has_arena());
+        assert!(wb.arena.is_none());
         let mut wb_out = Vec::new();
         {
             let mut collect = |i, r: crate::err::Result<blake3::Hash>| {
@@ -1366,7 +1320,7 @@ mod test {
             };
             let mut sink = super::Sink { done: &mut collect, open: true };
             wb.push_slice(0, b"abc", blake3::Mode::Plain, &mut sink);
-            assert!(wb.has_arena());
+            assert!(wb.arena.is_some());
             wb.flush(blake3::Mode::Plain, &mut sink);
         }
         assert_eq!(wb_out, vec![(0, blake3::convenience::hash(b"abc"))]);
@@ -1461,9 +1415,8 @@ mod test {
                 blake3::Mode::DeriveKey("b3sum-uring-room-test"),
                 blake3::throughput::Limits { messages: 2, rooms: super::LARGE_WINDOW },
             );
-            let mut deferred = std::collections::VecDeque::new();
             let mut m = blake3::throughput::block_on(pipe.message(0, Some(len as u64)));
-            super::stream_fd_into_rooms(&mut ring, &mut deferred, &mut pipe, &mut m, rf.as_raw_fd(), (len / 3) as u64).0.unwrap();
+            super::stream_fd_into_rooms(&mut ring, &mut pipe, &mut m, rf.as_raw_fd(), (len / 3) as u64).0.unwrap();
             pipe.end(m);
             let got = loop {
                 if let Some(blake3::throughput::Event::Hashed { hash, .. }) = pipe.next_event() {
@@ -1481,9 +1434,8 @@ mod test {
         let dir_file = std::fs::File::open(dir.path()).unwrap();
         let mut pipe =
             blake3::throughput::Pipeline::<usize, ()>::new(blake3::Mode::Plain, blake3::throughput::Limits { messages: 2, rooms: super::LARGE_WINDOW });
-        let mut deferred = std::collections::VecDeque::new();
         let mut m = blake3::throughput::block_on(pipe.message(9, Some(1_000_000)));
-        let (res, committed) = super::stream_fd_into_rooms(&mut ring, &mut deferred, &mut pipe, &mut m, dir_file.as_raw_fd(), 1_000_000);
+        let (res, committed) = super::stream_fd_into_rooms(&mut ring, &mut pipe, &mut m, dir_file.as_raw_fd(), 1_000_000);
         let err = res.unwrap_err();
         assert!(!committed);
         assert_eq!(err.raw_os_error(), Some(libc::EISDIR));
@@ -1783,13 +1735,13 @@ mod test {
     fn without_a_ring_the_file_opened_is_the_file_hashed() {
         blake3::initialize();
         let dir = crate::tempfile::tempdir().unwrap();
-        // A regular file past the small files' reads, and a pipe-like
-        // input that is no regular file: the two places that opened again.
-        let first: Vec<u8> = (0..crate::MAP_LEN + 4096).map(|i| (i * 13) as u8).collect();
-        let paths: Vec<PathBuf> = (0..2).map(|i| dir.path().join(format!("f{i}"))).collect();
-        for path in &paths {
-            std::fs::write(path, &first).unwrap();
-        }
+        // Cover both `< 4 MiB` (`COLD_RING_MAX_FILE`) and `>= 4 MiB` (`RingStream::Fallback`)
+        // no-ring paths so neither can ever reopen `paths[i]` by name.
+        let small_cold: Vec<u8> = (0..crate::MAP_LEN + 4096).map(|i| (i * 13) as u8).collect();
+        let large_cold: Vec<u8> = (0..(super::COLD_RING_MAX_FILE as usize) + 4096).map(|i| (i * 29) as u8).collect();
+        let paths = vec![dir.path().join("f0"), dir.path().join("f1")];
+        std::fs::write(&paths[0], &small_cold).unwrap();
+        std::fs::write(&paths[1], &large_cold).unwrap();
         *super::AFTER_OPEN.lock().unwrap() = Some(std::sync::Arc::new(|path| {
             std::fs::rename(path, path.with_extension("moved")).unwrap();
             std::fs::write(path, b"another file").unwrap();
@@ -1806,8 +1758,7 @@ mod test {
         super::set_force_miss(false);
         *super::AFTER_OPEN.lock().unwrap() = None;
         got.sort_by_key(|(i, _)| *i);
-        let want = blake3::convenience::hash(&first);
-        assert_eq!(got, vec![(0, want), (1, want)]);
+        assert_eq!(got, vec![(0, blake3::convenience::hash(&small_cold)), (1, blake3::convenience::hash(&large_cold))]);
     }
 
     /// When a ring sets up but `IORING_OP_READ` is unsupported (e.g. Linux 5.1..5.5),
@@ -2229,5 +2180,34 @@ mod test {
         assert_eq!(super::size_ring_workers(64, None, 4, 32), (1, 1));
         // Generous free budget keeps desired concurrency.
         assert_eq!(super::size_ring_workers(128, Some(4), 4, 32), (4, 29));
+    }
+
+    #[test]
+    fn no_mmap_512k_to_4m_queues_on_cold_ring_without_large_pipe() {
+        blake3::initialize();
+        let dir = crate::tempfile::tempdir().unwrap();
+        let data = vec![0x5Au8; 600 * 1024];
+        let want = blake3::convenience::hash(&data);
+        let p0 = dir.path().join("a.bin");
+        let p1 = dir.path().join("b.bin");
+        std::fs::write(&p0, &data).unwrap();
+        std::fs::write(&p1, &data).unwrap();
+        let paths = vec![p0, p1];
+
+        let mut args = crate::Args::for_test_plain_threads(paths.clone(), 2);
+        args.no_mmap = true;
+        super::COLD_LARGE_PIPE_USED.store(0, Ordering::SeqCst);
+        let mut got = Vec::new();
+        super::hash_paths(&args, &paths, None, &mut |idx, res| {
+            got.push((idx, res.unwrap()));
+            true
+        });
+        got.sort_by_key(|(i, _)| *i);
+        assert_eq!(got, vec![(0, want), (1, want)]);
+        assert_eq!(
+            super::COLD_LARGE_PIPE_USED.load(Ordering::SeqCst),
+            0,
+            "--no-mmap 512 KiB..4 MiB files must not fall through to the >= 4 MiB cold_large_pipe"
+        );
     }
 }

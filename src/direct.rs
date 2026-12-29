@@ -42,6 +42,8 @@ impl Piece {
     }
 }
 
+use crate::uring::AbortIfInFlight;
+
 /// Maximum 2 MiB aligned `O_DIRECT` buffers kept in flight by single-thread
 /// `io_uring` direct reads (`<= 8` pieces use up to `URING_SLOTS_SMALL` to
 /// avoid first-touch page faults on 4–16 MiB files; larger files grow lazily
@@ -49,19 +51,6 @@ impl Piece {
 const URING_SLOTS_SMALL: usize = 4;
 const URING_SLOTS: usize = 8;
 const URING_ENTRIES: u32 = 32;
-
-/// Crash-only unwind guard for `read_uring_1t`: declared after the ring and
-/// buffer borrow so any unwind in test builds aborts immediately (zero
-/// fail-stop I/O) before buffers with in-flight kernel DMA can be released.
-struct AbortIfInFlight<'a>(&'a core::cell::Cell<usize>);
-
-impl Drop for AbortIfInFlight<'_> {
-    fn drop(&mut self) {
-        if self.0.get() != 0 {
-            std::process::abort();
-        }
-    }
-}
 
 std::thread_local! {
     /// Reusable aligned direct-read buffers for single-thread `io_uring` direct
