@@ -195,6 +195,20 @@ pub(crate) struct Uring {
 // keep it `!Send + !Sync`, enforcing `IORING_SETUP_SINGLE_ISSUER` thread
 // affinity at compile time.
 
+/// Crash-only unwind guard for in-flight `io_uring` reads: declared after the
+/// ring and buffer storage so any unexpected unwind in test builds aborts
+/// immediately (zero fail-stop I/O) before buffers with active kernel DMA can
+/// be dropped.
+pub(crate) struct AbortIfInFlight<'a>(pub(crate) &'a Cell<usize>);
+
+impl Drop for AbortIfInFlight<'_> {
+    fn drop(&mut self) {
+        if self.0.get() != 0 {
+            std::process::abort();
+        }
+    }
+}
+
 thread_local! {
     /// Per-thread cached `Uring`: `IORING_SETUP_SINGLE_ISSUER` binds each ring
     /// to the `tid` that created it, so reuse stays strictly thread-local.
