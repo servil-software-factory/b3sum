@@ -194,8 +194,8 @@ What happens when a file changes during the run:
 | The file... | Read (including `--no-mmap` and `O_DIRECT`) | Mapped (`mmap`) |
 |---|---|---|
 | grows at its end | the added bytes are hashed if they arrive before `b3sum` reaches EOF | the added bytes are not hashed (mapped length is fixed at open) |
-| is cut short | if `b3sum` had already read past the new end (or across parallel `O_DIRECT` regions), it prints the hash of the bytes it read: a file that never existed | when `b3sum` reads a truncated page past the new end, the OS terminates it via default `SIGBUS` (zero application fail-stop I/O, subject to OS core-dump policy) without printing a hash; if `b3sum` already finished reading those pages, or if the cut falls inside the file's last memory page (4 KiB on most x86-64/Linux hosts, 16 KiB on Apple Silicon) where unread tail bytes read as zeros, it prints the hash of a file that never existed |
-| is overwritten in place | old bytes and new bytes may be mixed (and parallel `O_DIRECT` readers can visit different regions concurrently) | old bytes and new bytes may be mixed (and external writes into a live shared mapping violate `&[u8]` immutability) |
+| is cut short | positioned parallel readers (`O_DIRECT`, Windows parallel `ReadFile`) detect the length change and retry sequentially to EOF; sequential streaming itself prints the hash of the bytes read (a file that never existed if already-read bytes were truncated) | when `b3sum` reads a truncated page past the new end, the OS terminates it via default `SIGBUS` (zero application fail-stop I/O, subject to OS core-dump policy) without printing a hash; if `b3sum` already finished reading those pages, or if the cut falls inside the file's last memory page (4 KiB on most x86-64/Linux hosts, 16 KiB on Apple Silicon) where unread tail bytes read as zeros, it prints the hash of a file that never existed |
+| is overwritten in place | old bytes and new bytes may be mixed (and parallel `O_DIRECT` or Windows `ReadFile` readers can visit different regions concurrently) | old bytes and new bytes may be mixed (and external writes into a live shared mapping violate `&[u8]` immutability) |
 
 **Why `b3sum` does not try to detect concurrent modification automatically:**
 like `sha256sum`, `md5sum`, and official `b3sum`, `b3sum` does not lock input
@@ -216,18 +216,16 @@ in-place overwrites.
 
 ## Direct I/O for large cold files
 
-On Linux, `b3sum` can read cold regular files with direct I/O (bypassing the
-page cache) as an eligible optimization for standard digests (`--seek 0` with
-length `<= 32`, including under `--no-mmap`) or `--outboard`, subject to size,
-thread-budget, and filesystem support: a single cold file of 4 MiB or more
-(using multi-threaded `O_DIRECT` when multiple threads are available, or
-single-threaded `io_uring` + `O_DIRECT` with `--num-threads 1`), multiple cold
-files of 32 MiB or more when at least 4 direct-I/O threads per file worker are
-available (or 4 MiB or more with multiple threads when `io_uring` is
-unavailable), or any eligible cold file of 4 MiB or more with `--outboard`. Bypassing the cache avoids extra memory copies and leaves the page cache undisturbed when hashing large sets of files
-once. On a Ryzen 9700X with NVMe storage, hashing a cold 1 GiB file drops from
-0.22 s through the page cache to 0.10 s with direct I/O (measured with
-`bench-hashes`).
+On Linux, `b3sum` automatically reads large cold regular files past the page
+cache via `O_DIRECT` (both multi-threaded and single-threaded `io_uring` +
+`O_DIRECT`, including under `--no-mmap` and `--outboard`) whenever the
+filesystem supports direct I/O. Bypassing the cache avoids extra memory copies
+and leaves the page cache undisturbed when hashing large datasets once. On a
+Ryzen 9700X with NVMe storage, hashing a cold 1 GiB file drops from 0.22 s
+through the page cache to 0.10 s with direct I/O (measured with
+`bench-hashes`). On Windows, `b3sum` never memory-maps files (so `--no-mmap`
+is a no-op there), using sequential reads below 2 MiB and parallel positioned
+`OVERLAPPED` `ReadFile` at 2 MiB and above.
 
 ## Outboards for verified streaming
 
@@ -262,41 +260,33 @@ and [Servil Software Factory Manual](https://github.com/servil-software-factory/
 ([Chapter 1](https://github.com/servil-software-factory/.github/blob/main/manual/01-philosophy.md),
 [Chapter 2](https://github.com/servil-software-factory/.github/blob/main/manual/02-contracts-and-caller-obligations.md),
 [Chapter 3](https://github.com/servil-software-factory/.github/blob/main/manual/03-crash-only.md)).
-Supported build targets are `x86_64-unknown-linux-gnu`,
-`aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`,
-and `x86_64-pc-windows-gnu` (enforced in `build.rs`; for other platforms, see
-official upstream [BLAKE3 `b3sum`](https://github.com/BLAKE3-team/BLAKE3)).
-Static prebuilt release binaries cover Linux (`x86_64`, `aarch64`) and Windows
+Supported build targets are listed under [Contract](#contract) above (enforced
+in `build.rs`; for other platforms, see upstream
+[BLAKE3 `b3sum`](https://github.com/BLAKE3-team/BLAKE3)). Static prebuilt
+release binaries cover Linux (`x86_64`, `aarch64`) and Windows
 (`x86_64-pc-windows-gnu`); `aarch64-apple-darwin` and `x86_64-pc-windows-msvc`
 are source-build targets tested in GitHub CI (`io_uring` and planted-fault
-controls run on Linux). `--num-threads`
-is capped internally at `max(64, 4 × CPUs)` up to `1024`. Incremental dev
-`--version` stamps hash tracked files, staged index entries, and non-ignored
-untracked files under tracked subdirectories (not unstaged root scratch files);
-release scripts build from fresh `HEAD` clones.
+controls run on Linux). `--num-threads` is capped internally at
+`max(64, 4 × CPUs)` up to `1024`.
 
 ### Verification scope and limits
 
+See [`QUALITY.md`](QUALITY.md) and [`tools/verify/README.md`](tools/verify/README.md)
+for exact proof claim counts, planted-fault tallies, toolchain pins, and
+verification boundaries.
+
 | Check | What it verifies | Known limits |
 |---|---|---|
-| `cargo nextest run --locked --release` | Unit, CLI, `--check`, `--outboard`, PTY, FD-budget, and `io_uring` tests on all four GitHub-hosted CI targets | Runs on GitHub-hosted VMs (not dedicated native fleet hardware); BLAKE3 kernel proofs live in `blake3-servil-core`, not this crate |
-| `python3 tools/verify/run.py --controls` (Python 3.11+) | [Lean 4 source verification](tools/verify/README.md): 354 claims and 123 planted faults on macOS Arm64; 362 claims and 126 planted faults on Linux x86-64 (127 on Linux Arm64). The [checkfile reader](tools/verify/README.md#what-can-one-checkfile-read-return) counts LF in the 1 MiB cap. The [parser](tools/verify/README.md#which-lines-can-pass-the-parser) checks both text layouts, 64 lowercase hex digits, the exact 32 expected bytes and the name. The [Unix decoder](tools/verify/README.md#which-file-name-does-a-marked-record-mean) consumes every escape exactly once or rejects the name. Under the stated output contract, a canonical full-width record within the cap recovers the original lossless name and digest. On the serial path check the actual locked BLAKE3 startup (`initialize`, claim-before-self-test order, publication, pre-init panic, reuse, small turn), tree, context, digest comparison and standard output records. For short inputs (0–1,024 B per slice and raw context), cold initialization through stdout, `--check`, positioned EOF and one quiet checkfile record needs only the single-chunk worker and pool-width read (`Serial.Lower` is not used). Also checks XOF and Bao ordering, packet reads, EOF vs limits and promotion to streaming. A zero from a Linux cache probe alone is not EOF. A failed write credits only a prefix and prevents another flush from repeating it. | [Contracts and limits](tools/verify/README.md#explicit-boundary--tcb): `run_checks`, native and single-chunk workers, uncontended startup replies, library services for parallel and incremental work, path display and **output** escaping, file services and what stdout reports. No proof of concurrency, manifest authenticity, the whole CLI, actual OS effects, compiler or executable. |
-| `python3 tools/b3sum_controls.py` | 20 staged planted-fault controls on Linux (fd/ring/mmap/cancel/keyed/bounds/terminal-escaping regressions) | Targeted regression controls, not full repository-wide mutation coverage |
-| `python3 tools/unsafe_reasons.py` | Proximity check that shipped `unsafe` sites carry a `Sound:` comment and shipped `debug_assert*!` carries `Debug-only:` | Syntactic check; does not prove soundness of `unsafe` blocks |
-| `python3 tools/dependency_policy.py` & `controls` (`cargo-deny` / `cargo-vet`) | Dependency graph policy: the only third-party crate (`libc`) is exempted (not audited) in `supply-chain/config.toml`; `blake3-servil*` are published registry dependencies checksummed in `Cargo.lock` and audited in `supply-chain/audits.toml` | Rust toolchains are version-selected via `rustup` rather than manifest-hash-pinned; `--keyed` retains the 32-byte key in process memory until exit without zeroization or core-dump suppression |
+| `cargo nextest run --locked --release` | Unit, CLI, `--check`, `--outboard`, PTY, FD-budget, and `io_uring` tests across GitHub-hosted CI targets | Runs on GitHub-hosted VMs (not dedicated native fleet hardware); BLAKE3 kernel proofs live in `blake3-servil-core` |
+| `python3 tools/verify/run.py --controls` (Python 3.11+) | [Lean 4 source verification](tools/verify/README.md) (`354 claims` / `123 planted` faults on macOS Arm64; `362 claims` / `126 planted` faults on Linux x86-64): checkfile bounded reading/parsing/unescaping, canonical round-trip, serial locked BLAKE3 startup & hashing, XOF/Bao ordering, packet reads, `OutBuf` partial-write poisoning, and planted Rust fault controls | [Explicit boundary & TCB](tools/verify/README.md#explicit-boundary--tcb): no proof of concurrency, manifest authenticity, whole-CLI orchestration, actual OS effects, compiler, or executable |
+| `python3 tools/b3sum_controls.py` | Staged planted-fault controls on Linux (fd/ring/mmap/cancel/keyed/bounds/SIGBUS/terminal-escaping regressions) | Targeted regression controls, not repository-wide mutation coverage |
+| `python3 tools/unsafe_reasons.py` | Proximity check that shipped `unsafe` sites carry `Sound:` and shipped `debug_assert*!` carries `Debug-only:` | Syntactic check; does not prove soundness of `unsafe` blocks |
+| `python3 tools/dependency_policy.py` & `controls` (`cargo-deny` / `cargo-vet`) | Dependency graph policy: `libc` is the only third-party crate on Unix (zero on Windows); `blake3-servil*` are hash-pinned and audited in `supply-chain/audits.toml` | Rust toolchains are version-selected via `rustup`; `--keyed` retains the 32-byte key in process memory until exit |
 
 This repository's code is written primarily by AI agents under human direction,
 reviewed across rounds, with explicit human approval required for tags and
 releases; no independent third-party human audit of this standalone CLI I/O
 layer has been performed yet.
-
-The Lean runner pins Rust `nightly-2026-11-25`, Charon `0.1.341`, Aeneas
-`nightly-2026.12.12-b89ab1e` and Lean `4.36.0`. It also compares the actual
-host CLI with 120 output examples, 263 digest comparisons, 13 framing
-cases and 100 parser cases per profile. Additional transcripts check
-198 named output lines, 195 other spellings and 176 rejected names,
-including exact diagnostics and exit status. Those are tests, not a
-proof of the binary.
 
 Run the local verification checks from a checkout:
 
@@ -307,7 +297,7 @@ cargo nextest run --locked --release
 python3 tools/verify/test_verify.py
 python3 tools/verify/run.py --controls  # C2SP proofs, both replays, CLI comparisons, Rust faults
 python3 tools/unsafe_reasons.py
-python3 tools/b3sum_controls.py         # Linux: 20 staged planted-fault controls
+python3 tools/b3sum_controls.py         # Linux: staged planted-fault controls
 sh tools/ci-tools.sh cargo-deny cargo-vet
 python3 tools/test_dependency_policy.py
 python3 tools/dependency_policy.py

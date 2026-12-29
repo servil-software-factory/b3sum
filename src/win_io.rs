@@ -8,9 +8,9 @@
 //!    `ERROR_ACCESS_DENIED` on directory opens to `"Is a directory"`), and
 //!    fail-closed validation on invalid/detached standard handles.
 //! 2. **Binary `stdout` & `stdin` cursor discipline:** direct `WriteFile` to
-//!    `STD_OUTPUT_HANDLE` (guaranteeing binary `--raw` output with zero CRT
-//!    `\n` -> `\r\n` translation), `FlushFileBuffers` on exit to surface
-//!    delayed write errors, and `SetFilePointerEx` offset-0 detection + cursor
+//!    `STD_OUTPUT_HANDLE` (direct unbuffered single-write semantics for
+//!    `OutBuf` and binary `--raw` output without `LineWriter` or console UTF-8
+//!    validation) and `SetFilePointerEx` offset-0 detection + cursor
 //!    advancement for redirected `b3sum < file`.
 //! 3. **Zero-allocation small-file sequential path (`< 2 MiB`):** opens with
 //!    `FILE_FLAG_SEQUENTIAL_SCAN` and reads into a thread-local reusable buffer
@@ -56,7 +56,6 @@ type BOOL = i32;
 const INVALID_HANDLE_VALUE: HANDLE = (-1isize) as HANDLE;
 const STD_INPUT_HANDLE: DWORD = (-10i32) as DWORD;
 const STD_OUTPUT_HANDLE: DWORD = (-11i32) as DWORD;
-const STD_ERROR_HANDLE: DWORD = (-12i32) as DWORD;
 
 const GENERIC_READ: DWORD = 0x8000_0000;
 const FILE_SHARE_ALL: DWORD = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
@@ -73,7 +72,6 @@ const FILE_BEGIN: DWORD = 0;
 const FILE_CURRENT: DWORD = 1;
 const DUPLICATE_SAME_ACCESS: DWORD = 0x0000_0002;
 
-const ERROR_INVALID_FUNCTION: i32 = 1;
 const ERROR_ACCESS_DENIED: i32 = 5;
 const ERROR_HANDLE_EOF: i32 = 38;
 const ERROR_BROKEN_PIPE: i32 = 109;
@@ -126,7 +124,6 @@ struct OVERLAPPED {
 unsafe extern "system" {
     fn GetStdHandle(n_std_handle: DWORD) -> HANDLE;
     fn GetFileType(h_file: HANDLE) -> DWORD;
-    fn GetLastError() -> DWORD;
     fn GetFileInformationByHandle(h_file: HANDLE, lp_info: *mut BY_HANDLE_FILE_INFORMATION) -> BOOL;
     fn SetFilePointerEx(h_file: HANDLE, li_distance: i64, lp_new_pos: *mut i64, move_method: DWORD) -> BOOL;
     fn ReOpenFile(h_original_file: HANDLE, dw_desired_access: DWORD, dw_share_mode: DWORD, dw_flags_and_attributes: DWORD) -> HANDLE;
@@ -142,7 +139,6 @@ unsafe extern "system" {
     fn GetCurrentProcess() -> HANDLE;
     fn ReadFile(h_file: HANDLE, lp_buffer: *mut u8, n_bytes_to_read: DWORD, lp_bytes_read: *mut DWORD, lp_overlapped: *mut OVERLAPPED) -> BOOL;
     fn WriteFile(h_file: HANDLE, lp_buffer: *const u8, n_bytes_to_write: DWORD, lp_bytes_written: *mut DWORD, lp_overlapped: *mut OVERLAPPED) -> BOOL;
-    fn FlushFileBuffers(h_file: HANDLE) -> BOOL;
     fn GetOverlappedResult(h_file: HANDLE, lp_overlapped: *mut OVERLAPPED, lp_transferred: *mut DWORD, b_wait: BOOL) -> BOOL;
     fn CreateEventW(lp_event_attributes: *mut c_void, b_manual_reset: BOOL, b_initial_state: BOOL, lp_name: *const u16) -> HANDLE;
     fn ResetEvent(h_event: HANDLE) -> BOOL;
@@ -177,12 +173,13 @@ impl Drop for WinHandle {
     }
 }
 
-/// Identity of an open Windows file or stream object.
+/// OS-identifiable Windows file or stream object (volume serial + 64-bit file
+/// index). Anonymous pipes and consoles without a `(volume, index)` have
+/// `None` in [`FdMeta::id`], making unmatchable stream sentinels unrepresentable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StreamId {
-    FileIndex { volume: u32, index: u64 },
-    StdIn,
-    UnknownStream,
+pub(crate) struct StreamId {
+    volume: u32,
+    index: u64,
 }
 
 /// File semantics relevant to handle aliasing and offset ownership.
@@ -195,7 +192,7 @@ pub(crate) enum FileKind {
 /// Metadata queried directly from an open Win32 handle.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FdMeta {
-    pub(crate) id: StreamId,
+    pub(crate) id: Option<StreamId>,
     pub(crate) kind: FileKind,
     pub(crate) len: u64,
 }
@@ -204,6 +201,11 @@ impl FdMeta {
     #[inline]
     pub(crate) fn is_file(self) -> bool {
         self.kind == FileKind::Regular
+    }
+
+    #[inline]
+    pub(crate) fn stream_id(self) -> Option<StreamId> {
+        (self.kind == FileKind::Stream).then_some(self.id).flatten()
     }
 }
 
@@ -274,7 +276,7 @@ pub(crate) struct StdinContext {
 
 impl StdinContext {
     pub(crate) fn current() -> Self {
-        let stdin_stream = validate_stdin_handle().ok().filter(|m| m.kind == FileKind::Stream).map(|m| m.id);
+        let stdin_stream = validate_stdin_handle().ok().and_then(FdMeta::stream_id);
         Self { stdin_stream }
     }
 
@@ -297,7 +299,7 @@ fn is_valid_handle(h: HANDLE) -> bool {
 
 /// Inspect an open Win32 handle, rejecting directories and invalid/unknown
 /// handle types fail-closed.
-pub(crate) fn validate_handle(h: HANDLE, is_stdin: bool) -> crate::err::Result<FdMeta> {
+pub(crate) fn validate_handle(h: HANDLE) -> crate::err::Result<FdMeta> {
     if !is_valid_handle(h) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid Windows file handle").into());
     }
@@ -319,7 +321,7 @@ pub(crate) fn validate_handle(h: HANDLE, is_stdin: bool) -> crate::err::Result<F
             }
             let len = (u64::from(info.n_file_size_high) << 32) | u64::from(info.n_file_size_low);
             let index = (u64::from(info.n_file_index_high) << 32) | u64::from(info.n_file_index_low);
-            let id = StreamId::FileIndex { volume: info.dw_volume_serial_number, index };
+            let id = Some(StreamId { volume: info.dw_volume_serial_number, index });
             Ok(FdMeta { id, kind: FileKind::Regular, len })
         }
         FILE_TYPE_PIPE | FILE_TYPE_CHAR => {
@@ -330,25 +332,16 @@ pub(crate) fn validate_handle(h: HANDLE, is_stdin: bool) -> crate::err::Result<F
                 // Sound: `GetFileInformationByHandle` succeeded and initialized `info`.
                 let info = unsafe { info.assume_init() };
                 let index = (u64::from(info.n_file_index_high) << 32) | u64::from(info.n_file_index_low);
-                if index != 0 || info.dw_volume_serial_number != 0 {
-                    StreamId::FileIndex { volume: info.dw_volume_serial_number, index }
-                } else if is_stdin {
-                    StreamId::StdIn
-                } else {
-                    StreamId::UnknownStream
-                }
-            } else if is_stdin {
-                StreamId::StdIn
+                if index != 0 || info.dw_volume_serial_number != 0 { Some(StreamId { volume: info.dw_volume_serial_number, index }) } else { None }
             } else {
-                StreamId::UnknownStream
+                None
             };
             Ok(FdMeta { id, kind: FileKind::Stream, len: 0 })
         }
         FILE_TYPE_UNKNOWN => {
-            // Sound: `GetLastError` reads thread-local Win32 error code.
-            let gle = unsafe { GetLastError() };
-            if gle != 0 {
-                Err(io::Error::from_raw_os_error(i32::try_from(gle).unwrap_or(1)).into())
+            let err = io::Error::last_os_error();
+            if err.raw_os_error().is_some_and(|code| code != 0) {
+                Err(err.into())
             } else {
                 Err(io::Error::new(io::ErrorKind::InvalidInput, "unsupported file handle type").into())
             }
@@ -360,11 +353,11 @@ pub(crate) fn validate_handle(h: HANDLE, is_stdin: bool) -> crate::err::Result<F
 pub(crate) fn validate_stdin_handle() -> crate::err::Result<FdMeta> {
     // Sound: queries the process's standard input handle.
     let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
-    validate_handle(h, true)
+    validate_handle(h)
 }
 
 pub(crate) fn validate_file_handle(file: &File) -> crate::err::Result<FdMeta> {
-    validate_handle(file.as_raw_handle().cast(), false)
+    validate_handle(file.as_raw_handle().cast())
 }
 
 /// Open `path` for read-only sequential scanning on Windows with full sharing
@@ -395,11 +388,7 @@ pub(crate) fn open_with_ring_eviction(mut open: impl FnMut() -> io::Result<File>
 pub(crate) fn open_checked(path: &Path, forbidden: Option<StreamId>) -> crate::err::Result<(File, FdMeta)> {
     let file = open_win_read(path)?;
     let meta = validate_file_handle(&file)?;
-    if let Some(forbid) = forbidden
-        && meta.kind == FileKind::Stream
-        && meta.id != StreamId::UnknownStream
-        && meta.id == forbid
-    {
+    if forbidden.is_some() && meta.stream_id() == forbidden {
         crate::bail!("this checkfile is a stream, and cannot also be a file to check");
     }
     Ok((file, meta))
@@ -411,7 +400,7 @@ pub(crate) fn open_checked(path: &Path, forbidden: Option<StreamId>) -> crate::e
 pub(crate) fn stdin_file() -> Option<(File, FdMeta)> {
     // Sound: queries the process's standard input handle.
     let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
-    let meta = validate_handle(h, true).ok()?;
+    let meta = validate_handle(h).ok()?;
     if !meta.is_file() {
         return None;
     }
@@ -450,7 +439,8 @@ pub(crate) fn advance_stdin_cursor(offset: u64) -> io::Result<()> {
 }
 
 /// Write `chunk` directly to `STD_OUTPUT_HANDLE` via Win32 `WriteFile`
-/// (strictly binary mode — zero CRT `\n` -> `\r\n` corruption for `--raw`).
+/// (direct unbuffered single-write semantics for `OutBuf` and binary `--raw`
+/// output without `LineWriter` or console UTF-8 validation).
 pub(crate) fn write_stdout_once(chunk: &[u8]) -> io::Result<usize> {
     // Sound: queries the process's standard output handle.
     let h = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
@@ -471,40 +461,12 @@ pub(crate) fn write_stdout_once(chunk: &[u8]) -> io::Result<usize> {
     Ok(usize::try_from(written).expect("u32 fits in usize on 64-bit Windows"))
 }
 
-/// Flush `STD_OUTPUT_HANDLE` before exiting when stdout received output,
-/// surfacing delayed disk/network write errors while ignoring
-/// `ERROR_INVALID_FUNCTION` on consoles/pipes where flush is inapplicable.
-pub(crate) fn flush_stdout_on_exit() -> io::Result<()> {
-    // Sound: queries the process's standard output handle.
-    let h = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
-    if !is_valid_handle(h) {
-        return Ok(());
-    }
-    // Sound: queries handle type of valid handle `h`.
-    if unsafe { GetFileType(h) } != FILE_TYPE_DISK {
-        return Ok(());
-    }
-    // Sound: flushes OS buffers for valid disk handle `h`.
-    let ok = unsafe { FlushFileBuffers(h) };
-    if ok == 0 {
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(ERROR_INVALID_FUNCTION) {
-            return Ok(());
-        }
-        return Err(err);
-    }
-    Ok(())
-}
-
 /// Check whether `path` refers to the same Windows stream identity as `stream`.
 pub(crate) fn path_matches_stream(path: &Path, stream: StreamId) -> bool {
-    if stream == StreamId::UnknownStream {
-        return false;
-    }
     let Ok(f) = open_win_read(path) else {
         return false;
     };
-    validate_file_handle(&f).is_ok_and(|m| m.kind == FileKind::Stream && m.id == stream)
+    validate_file_handle(&f).is_ok_and(|m| m.stream_id() == Some(stream))
 }
 
 /// Windows processes have a 16M handle ceiling (no tight 1024 `RLIMIT_NOFILE`),
@@ -699,6 +661,11 @@ pub(crate) fn hash_large_file_parallel(mode: blake3::Mode<'_>, file: &File, len:
         return Err(ParallelFailure::Unavailable);
     }
     cvs.resize(pieces, Cv::unset());
+    let mut next = Vec::new();
+    if next.try_reserve_exact((pieces - 1) / 2).is_err() {
+        return Err(ParallelFailure::Unavailable);
+    }
+    next.resize((pieces - 1) / 2, Cv::unset());
 
     let tree = TreeHasher::new(mode);
     let last = std::sync::OnceLock::new();
@@ -796,19 +763,14 @@ pub(crate) fn hash_large_file_parallel(mode: blake3::Mode<'_>, file: &File, len:
 
     let mut last_cv = last.into_inner().expect("last piece was hashed");
     cvs.truncate(pieces - 1);
-    let mut next = Vec::new();
-    if next.try_reserve_exact(cvs.len() / 2).is_err() {
-        return Err(ParallelFailure::Unavailable);
-    }
-    next.resize(cvs.len() / 2, Cv::unset());
     while cvs.len() > 1 {
         let pairs = cvs.len() / 2;
+        next.truncate(pairs);
         tree.parent_cvs(&cvs[..2 * pairs], &mut next[..pairs]);
         if cvs.len() % 2 == 1 {
             last_cv = tree.last_parent_cv(&cvs[2 * pairs], &last_cv);
         }
-        cvs.truncate(pairs);
-        cvs.copy_from_slice(&next[..pairs]);
+        core::mem::swap(&mut cvs, &mut next);
     }
     Ok(tree.root_hash(&cvs[0], &last_cv, len))
 }

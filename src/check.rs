@@ -372,7 +372,7 @@ pub(crate) fn check_one_checkfile(path: &Path, args: &Args, stdin_ctx: &StdinCon
         let meta = file_end::validate_byte_stream_fd(0)?;
         #[cfg(windows)]
         let meta = file_end::validate_stdin_handle()?;
-        own = (meta.kind == file_end::FileKind::Stream).then_some(meta.id);
+        own = meta.stream_id();
         #[cfg(target_os = "macos")]
         let offset = if role == InputRole::StdinDash && meta.kind == file_end::FileKind::Regular {
             Some(file_end::current_fd_offset(stdin_reader.as_fd())?)
@@ -398,7 +398,7 @@ pub(crate) fn check_one_checkfile(path: &Path, args: &Args, stdin_ctx: &StdinCon
             let meta = file_end::validate_file_handle(&file)?;
             (file, meta)
         };
-        own = (meta.kind == file_end::FileKind::Stream).then_some(meta.id);
+        own = meta.stream_id();
         checkfile_is_stdin = own.is_some() && own == stdin_ctx.stdin_stream_id();
         #[cfg(target_os = "macos")]
         let offset = if meta.kind == file_end::FileKind::Regular { Some(0) } else { None };
