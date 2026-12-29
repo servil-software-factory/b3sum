@@ -241,8 +241,8 @@ impl Args {
     /// cannot be mapped: the one place b3sum maps a file to hash it. A
     /// mapped file must not be modified in place while being hashed (see
     /// `README.md`; pass `--no-mmap` for live files). A shortened file stops
-    /// the process via default OS `SIGBUS` when its lost pages are read
-    /// (`reset_sigbus_default`). (BLAKE3 #432: the option was accepted and did
+    /// the process with a user-facing diagnostic when its lost pages are read
+    /// (`explain_sigbus`). (BLAKE3 #432: the option was accepted and did
     /// nothing.)
     #[cfg(unix)]
     pub(crate) fn map(&self, file: &impl std::os::fd::AsRawFd, len: u64) -> Option<mmap::Mmap> {
@@ -253,8 +253,8 @@ impl Args {
         MAPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Sound: the mapping is read-only and the CLI documents that files
         // must not be modified concurrently while hashed (pass `--no-mmap`
-        // for mutable inputs; truncation outside the final page terminates
-        // immediately via default OS `SIGBUS`).
+        // for mutable inputs; truncation outside the final page triggers
+        // `explain_sigbus`).
         unsafe { mmap::Mmap::map(file, len) }.ok()
     }
 
@@ -1644,20 +1644,99 @@ fn hash_inputs(args: &Args, stdin_ctx: &StdinContext, out: &mut OutBuf) -> u64 {
     failed
 }
 
-/// Ensure `SIGBUS` terminates the process immediately via the OS default
-/// disposition with zero application fail-stop I/O (Servil Software Factory
-/// Manual Ch. 3), even if a parent process inherited `SIG_IGN` or a blocked
-/// `SIGBUS` mask. Fails closed via `std::process::abort()` if the OS refuses
-/// to restore the disposition or unblock the signal.
+/// Print a short user-facing diagnostic when `SIGBUS` arrives from reading a
+/// truncated or unreadable memory-mapped file (`BUS_ADRERR` / `BUS_OBJERR` —
+/// part of the kernel's `mmap` contract) without blocking on an undrained
+/// stderr pipe, while failing stop with zero application I/O (default OS
+/// `SIGBUS`) for non-contract faults such as alignment bugs (`BUS_ADRALN`) or
+/// hardware memory errors (`BUS_MCEERR_*`). Fails closed via
+/// `std::process::abort()` if the OS refuses to install the handler or unblock
+/// `SIGBUS` at startup.
 #[cfg(unix)]
-fn reset_sigbus_default() {
-    // Sound: called before spawning worker threads; sets `SIG_DFL` via
-    // `sigaction` and unblocks `SIGBUS` via `pthread_sigmask` so synchronous
-    // mapping faults terminate immediately under the OS default disposition.
+fn explain_sigbus() {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    extern "C" fn on_sigbus(_sig: libc::c_int, info: *mut libc::siginfo_t, _ctx: *mut libc::c_void) {
+        // On Linux, truncated/unreadable mapped pages deliver `BUS_ADRERR`/`BUS_OBJERR`
+        // (excluding `BUS_ADRALN`, `BUS_MCEERR_*`, and software `SI_USER`/`SI_TKILL`).
+        // On macOS ARM64 XNU (`bsd/dev/arm64/unix_signal.c`), `sendsig` hardcodes
+        // `si_code = BUS_ADRALN` (1) even for truncated-`mmap` `SIGBUS` while setting
+        // `si_addr` to the faulting address (`FAR_EL1`), whereas non-mapping hardware
+        // faults also set a non-null `si_addr` outside our mappings and software
+        // `raise`/`kill` sets `si_addr == null`. Checking that `si_addr` lies inside
+        // a currently live `Mmap` registered in `src/mmap.rs` isolates mapped-file
+        // faults on macOS and fails stop via `SIG_DFL` for everything else.
+        let is_mapped_file_fault = !info.is_null() && {
+            // Sound: `info` is kernel-supplied under `SA_SIGINFO` and verified non-null above.
+            let si = unsafe { &*info };
+            #[cfg(target_os = "macos")]
+            {
+                !si.si_addr.is_null() && mmap::contains_active_addr(si.si_addr as usize)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                matches!(si.si_code, libc::BUS_ADRERR | libc::BUS_OBJERR)
+            }
+        };
+        if !is_mapped_file_fault {
+            // Non-contract fault (internal alignment bug, hardware MCE, etc.):
+            // restore `SIG_DFL`, unblock `SIGBUS`, and re-raise with zero I/O.
+            // Sound: `sigaction`, `sigemptyset`, `sigaddset`, `pthread_sigmask`,
+            // `raise`, and `_exit` are async-signal-safe.
+            unsafe {
+                let mut dfl: libc::sigaction = core::mem::zeroed();
+                dfl.sa_sigaction = libc::SIG_DFL;
+                let _ = libc::sigemptyset(&mut dfl.sa_mask);
+                let _ = libc::sigaction(libc::SIGBUS, &dfl, core::ptr::null_mut());
+                let mut unblock = core::mem::MaybeUninit::<libc::sigset_t>::uninit();
+                if libc::sigemptyset(unblock.as_mut_ptr()) == 0 && libc::sigaddset(unblock.as_mut_ptr(), libc::SIGBUS) == 0 {
+                    let _ = libc::pthread_sigmask(libc::SIG_UNBLOCK, unblock.as_ptr(), core::ptr::null_mut());
+                }
+                let _ = libc::raise(libc::SIGBUS);
+                libc::_exit(128 + libc::SIGBUS);
+            }
+        }
+        if !SAID.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            const MESSAGE: &[u8] = b"b3sum: bus error while reading a mapped file (likely truncated while hashing; pass --no-mmap for live files)\n";
+            const _: () = assert!(MESSAGE.len() <= 512);
+            // Non-blocking best-effort stderr write: `poll(POLLOUT, 0)` is
+            // POSIX async-signal-safe on Linux and macOS and guarantees at
+            // least `PIPE_BUF` (4096 B Linux / 512 B macOS) free on pipes
+            // without mutating shared fd flags via `O_NONBLOCK`.
+            let mut pfd = libc::pollfd { fd: 2, events: libc::POLLOUT, revents: 0 };
+            // Sound: `poll` and `write` are async-signal-safe; `MESSAGE` is static.
+            if unsafe { libc::poll(&raw mut pfd, 1, 0) } == 1
+                && (pfd.revents & libc::POLLOUT) != 0
+                && (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) == 0
+            {
+                let _ = unsafe { libc::write(2, MESSAGE.as_ptr().cast(), MESSAGE.len()) };
+            }
+            DONE.store(true, std::sync::atomic::Ordering::Release);
+        } else {
+            for _ in 0..1_000_000u32 {
+                if DONE.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+        }
+        // Sound: `_exit` is async-signal-safe.
+        unsafe { libc::_exit(1) };
+    }
+
+    // Sound: called before spawning worker threads; installs `on_sigbus` with
+    // `SA_SIGINFO`, masking `SIGPIPE`/`SIGTTOU` during the handler, and
+    // unblocks `SIGBUS` via `pthread_sigmask`.
     unsafe {
         let mut sa: libc::sigaction = core::mem::zeroed();
-        sa.sa_sigaction = libc::SIG_DFL;
-        if libc::sigemptyset(&mut sa.sa_mask) != 0 || libc::sigaction(libc::SIGBUS, &sa, core::ptr::null_mut()) != 0 {
+        sa.sa_flags = libc::SA_SIGINFO;
+        sa.sa_sigaction = (on_sigbus as extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void)) as usize;
+        if libc::sigemptyset(&mut sa.sa_mask) != 0
+            || libc::sigaddset(&mut sa.sa_mask, libc::SIGPIPE) != 0
+            || libc::sigaddset(&mut sa.sa_mask, libc::SIGTTOU) != 0
+            || libc::sigaction(libc::SIGBUS, &sa, core::ptr::null_mut()) != 0
+        {
             std::process::abort();
         }
         let mut unblock = core::mem::MaybeUninit::<libc::sigset_t>::uninit();
@@ -1671,7 +1750,7 @@ fn reset_sigbus_default() {
 }
 
 #[cfg(not(unix))]
-fn reset_sigbus_default() {}
+fn explain_sigbus() {}
 
 fn main() -> err::Result<()> {
     #[cfg(unix)]
@@ -1680,7 +1759,7 @@ fn main() -> err::Result<()> {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
-    reset_sigbus_default();
+    explain_sigbus();
     blake3::initialize();
     let args = Args::parse()?;
     configure_threads(&args);

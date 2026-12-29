@@ -670,16 +670,17 @@ fn collect_check_batch_enforces_retained_byte_budget() {
 
 #[cfg(unix)]
 #[test]
-fn sigbus_terminates_immediately_even_when_blocked_or_ignored_with_full_stderr() {
-    // Crash-only fail-stop (Manual Ch. 3): `reset_sigbus_default()` resets
-    // `SIGBUS` to `SIG_DFL` and unblocks it so a mapping fault terminates
-    // immediately via default OS `SIGBUS` with zero application fail-stop I/O,
-    // even if a parent process ignored or blocked `SIGBUS` and stderr is a full
-    // undrained pipe.
+fn sigbus_explains_mmap_truncation_and_fails_stop_on_non_contract_faults() {
+    // Contract boundary:
+    // - Mapped-file truncation (`BUS_ADRERR`, triggered here by a real truncated
+    //   2-page `mmap` read even after parent `SIG_IGN` + blocked `SIGBUS`) prints
+    //   the user-facing diagnostic and exits 1 without blocking on a stuffed pipe.
+    // - Non-contract `SIGBUS` (e.g. `raise(SIGBUS)`, alignment bug, or hardware
+    //   MCE) fails stop immediately via default OS `SIGBUS` with zero stderr I/O.
     use std::os::fd::FromRawFd;
     use std::os::unix::process::ExitStatusExt;
-    const CHILD: &str = "B3SUM_TEST_SIGBUS_DEFAULT";
-    if std::env::var_os(CHILD).is_some() {
+    const CHILD: &str = "B3SUM_TEST_SIGBUS_MODE";
+    if let Ok(mode) = std::env::var(CHILD) {
         unsafe {
             assert_ne!(libc::signal(libc::SIGBUS, libc::SIG_IGN), libc::SIG_ERR, "setup SIG_IGN failed");
             let mut block = core::mem::MaybeUninit::<libc::sigset_t>::uninit();
@@ -687,22 +688,59 @@ fn sigbus_terminates_immediately_even_when_blocked_or_ignored_with_full_stderr()
             assert_eq!(libc::sigaddset(block.as_mut_ptr(), libc::SIGBUS), 0, "setup sigaddset failed");
             assert_eq!(libc::pthread_sigmask(libc::SIG_BLOCK, block.as_ptr(), core::ptr::null_mut()), 0, "setup SIG_BLOCK failed");
         }
-        crate::reset_sigbus_default();
-        unsafe { libc::raise(libc::SIGBUS) };
-        std::process::exit(0);
+        crate::explain_sigbus();
+        if mode == "mmap" {
+            let dir = crate::tempfile::tempdir().unwrap();
+            let path = dir.path().join("trunc.bin");
+            let page = crate::page_size();
+            let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+            file.set_len((2 * page) as u64).unwrap();
+            let map = unsafe { crate::mmap::Mmap::map(&file, (2 * page) as u64) }.unwrap();
+            file.set_len(0).unwrap();
+            // Trigger a real kernel `BUS_ADRERR` reading the truncated second page.
+            let _ = std::hint::black_box(unsafe { core::ptr::read_volatile(map.as_ptr().add(page)) });
+            std::process::exit(0);
+        } else {
+            // Non-contract SIGBUS (`SI_TKILL` / `SI_USER` != `BUS_ADRERR | BUS_OBJERR`).
+            unsafe { libc::raise(libc::SIGBUS) };
+            std::process::exit(0);
+        }
     }
 
-    // Subcase A: writable stderr pipe receives zero application diagnostic bytes.
+    let test_name = "unit_tests::sigbus_explains_mmap_truncation_and_fails_stop_on_non_contract_faults";
+
+    // Subcase A1: real truncated-mmap SIGBUS on a writable pipe emits explanation and exits 1.
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "unit_tests::sigbus_terminates_immediately_even_when_blocked_or_ignored_with_full_stderr", "--nocapture"])
-        .env(CHILD, "1")
+        .args(["--exact", test_name, "--nocapture"])
+        .env(CHILD, "mmap")
         .stdout(std::process::Stdio::null())
         .output()
         .unwrap();
-    assert_eq!(output.status.signal(), Some(libc::SIGBUS), "expected default SIGBUS with writable stderr, got {:?}", output.status);
-    assert!(output.stderr.is_empty(), "crash-only SIGBUS must emit zero application stderr I/O, got {:?}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(output.status.code(), Some(1), "expected exit 1 on truncated-mmap SIGBUS, got {:?}", output.status);
+    let err_pipe = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        err_pipe.contains("bus error while reading a mapped file") && err_pipe.contains("--no-mmap"),
+        "expected SIGBUS explanation on pipe, got {err_pipe:?}"
+    );
 
-    // Subcase B: completely stuffed, undrained stderr pipe still terminates immediately.
+    // Subcase A2: append-mode regular file (`2>>job.log`) preserves existing bytes and appends explanation.
+    let dir = crate::tempfile::tempdir().unwrap();
+    let err_path = dir.path().join("sigbus.err");
+    std::fs::write(&err_path, b"EXISTING_LOG_PREFIX\n").unwrap();
+    let err_file = std::fs::OpenOptions::new().append(true).open(&err_path).unwrap();
+    let reg_status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test_name, "--nocapture"])
+        .env(CHILD, "mmap")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::from(err_file))
+        .status()
+        .unwrap();
+    assert_eq!(reg_status.code(), Some(1), "expected exit 1 on regular-file stderr, got {reg_status:?}");
+    let err_reg = std::fs::read_to_string(&err_path).unwrap();
+    assert!(err_reg.starts_with("EXISTING_LOG_PREFIX\n"), "must preserve existing log prefix, got {err_reg:?}");
+    assert!(err_reg.contains("bus error while reading a mapped file"), "expected SIGBUS explanation in regular file, got {err_reg:?}");
+
+    // Subcase B: real truncated-mmap SIGBUS with a completely stuffed undrained stderr pipe exits 1 promptly.
     let mut ends = [0i32; 2];
     assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
     let flags = unsafe { libc::fcntl(ends[1], libc::F_GETFL) };
@@ -718,8 +756,8 @@ fn sigbus_terminates_immediately_even_when_blocked_or_ignored_with_full_stderr()
     assert_eq!(unsafe { libc::fcntl(ends[1], libc::F_SETFL, flags) }, 0);
     let stderr_file = unsafe { std::fs::File::from_raw_fd(ends[1]) };
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "unit_tests::sigbus_terminates_immediately_even_when_blocked_or_ignored_with_full_stderr", "--nocapture"])
-        .env(CHILD, "1")
+        .args(["--exact", test_name, "--nocapture"])
+        .env(CHILD, "mmap")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::from(stderr_file))
         .spawn()
@@ -738,7 +776,21 @@ fn sigbus_terminates_immediately_even_when_blocked_or_ignored_with_full_stderr()
         std::thread::sleep(std::time::Duration::from_millis(10));
     };
     unsafe { libc::close(ends[0]) };
-    assert_eq!(status.signal(), Some(libc::SIGBUS), "expected immediate default SIGBUS termination, got {status:?}");
+    assert_eq!(status.code(), Some(1), "expected prompt exit 1 with stuffed stderr pipe, got {status:?}");
+
+    // Subcase C: non-contract SIGBUS fails stop via default OS SIGBUS with zero stderr I/O.
+    let non_contract = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test_name, "--nocapture"])
+        .env(CHILD, "other")
+        .stdout(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(non_contract.status.signal(), Some(libc::SIGBUS), "non-contract SIGBUS must die via default SIGBUS, got {:?}", non_contract.status);
+    assert!(
+        non_contract.stderr.is_empty(),
+        "non-contract SIGBUS must emit zero application stderr I/O, got {:?}",
+        String::from_utf8_lossy(&non_contract.stderr)
+    );
 }
 
 #[cfg(target_os = "linux")]
