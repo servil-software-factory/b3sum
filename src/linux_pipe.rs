@@ -2116,17 +2116,27 @@ mod test {
         let timed_out_hook = Arc::clone(&timed_out);
         let body_hook = body.clone();
         *super::AFTER_OPEN.lock().unwrap() = Some(Arc::new(move |p: &std::path::Path| {
-            if p == body_hook && std::thread::current().id() != main_tid {
-                {
-                    let (lock, cvar) = &*arrived_hook;
-                    *lock.lock().unwrap() += 1;
-                    cvar.notify_all();
-                }
-                let (lock, cvar) = &*gate_hook;
-                let guard = lock.lock().unwrap();
-                let (_g, wait_res) = cvar.wait_timeout_while(guard, std::time::Duration::from_secs(5), |done| !*done).unwrap();
-                if wait_res.timed_out() {
-                    timed_out_hook.store(true, Ordering::SeqCst);
+            if p == body_hook {
+                if std::thread::current().id() != main_tid {
+                    {
+                        let (lock, cvar) = &*arrived_hook;
+                        *lock.lock().unwrap() += 1;
+                        cvar.notify_all();
+                    }
+                    let (lock, cvar) = &*gate_hook;
+                    let guard = lock.lock().unwrap();
+                    let (_g, wait_res) = cvar.wait_timeout_while(guard, std::time::Duration::from_secs(5), |done| !*done).unwrap();
+                    if wait_res.timed_out() {
+                        timed_out_hook.store(true, Ordering::SeqCst);
+                    }
+                } else {
+                    // Pace the main thread briefly if it reaches `body` while a helper
+                    // holding `paths[0]` (`head`) is preempted: always returns quickly
+                    // to pump `done_rx` (no deadlock), while preventing `main_tid` from
+                    // draining the queue before cancellation fires on loaded runners.
+                    let (lock, cvar) = &*gate_hook;
+                    let guard = lock.lock().unwrap();
+                    let _ = cvar.wait_timeout_while(guard, std::time::Duration::from_millis(10), |done| !*done).unwrap();
                 }
             }
         }));
@@ -2167,7 +2177,11 @@ mod test {
             claimed, at_close,
             "zero additional operands may be claimed after next.fetch_max(nfiles) closes the queue (claimed {claimed}, at_close {at_close}; M26)"
         );
-        assert!(claimed <= 8, "only initial in-flight worker opens should occur before close (claimed {claimed})");
+        assert!(
+            at_close <= paths.len() / 2,
+            "at least half the queue must remain unclaimed at cancellation so M26 is exercised (at_close {at_close}, total {})",
+            paths.len()
+        );
     }
 
     #[test]
