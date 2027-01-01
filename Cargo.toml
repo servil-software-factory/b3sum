@@ -15,7 +15,7 @@ name = "b3sum"
 path = "src/main.rs"
 
 [dependencies]
-blake3 = { version = "=0.21.0+b3-bcd9g9mgqs46jd7a562vmtgwztdn6hf5tzf1qprmzmjv2bm2y6ph", package = "blake3-servil" }
+blake3 = { git = "https://github.com/servil-software-factory/BLAKE3", rev = "eff873495e53e36f188c1ab865780e61b3abeaeb", package = "blake3-servil-multithreaded" }
 
 [target.'cfg(unix)'.dependencies]
 # Unix syscalls: memory-mapped reads, direct I/O, io_uring, signals, fstat.

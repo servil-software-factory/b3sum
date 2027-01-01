@@ -535,7 +535,7 @@ pub(crate) fn hash_small_sequential(mode: blake3::Mode<'_>, file: &mut File, ini
             let hash = crate::hash_slice_32(mode, &buf[..filled]);
             return Ok(HashRead { hash, bytes_hashed: filled as u64, cursor_moved: true });
         }
-        let mut hasher = blake3::convenience::Hasher::new(mode, None);
+        let mut hasher = blake3::convenience::Hasher::new(mode);
         let mut total = filled as u64;
         crate::update(&mut hasher, &buf[..filled]);
         let chunk_len = buf.len().min(1 << 20);
@@ -660,18 +660,18 @@ pub(crate) fn hash_large_file_parallel(mode: blake3::Mode<'_>, file: &File, len:
     if cvs.try_reserve_exact(pieces).is_err() {
         return Err(ParallelFailure::Unavailable);
     }
-    cvs.resize(pieces, Cv::unset());
+    cvs.resize_with(pieces, core::mem::MaybeUninit::<Cv>::uninit);
     let mut next = Vec::new();
     if next.try_reserve_exact((pieces - 1) / 2).is_err() {
         return Err(ParallelFailure::Unavailable);
     }
-    next.resize((pieces - 1) / 2, Cv::unset());
+    next.resize_with((pieces - 1) / 2, core::mem::MaybeUninit::<Cv>::uninit);
 
     let tree = TreeHasher::new(mode);
     let last = std::sync::OnceLock::new();
 
     struct Shared<'a> {
-        pieces: core::iter::Enumerate<core::slice::ChunksMut<'a, Cv>>,
+        pieces: core::iter::Enumerate<core::slice::ChunksMut<'a, core::mem::MaybeUninit<Cv>>>,
         failure: Option<ParallelFailure>,
     }
     let shared = Mutex::new(Shared { pieces: cvs.chunks_mut(1).enumerate(), failure: None });
@@ -723,7 +723,7 @@ pub(crate) fn hash_large_file_parallel(mode: blake3::Mode<'_>, file: &File, len:
             if i + 1 == pieces {
                 let _ = last.set(local_tree.last_cv((i as u64) << PARALLEL_LEVEL, &buf[..want]));
             } else {
-                slot[0] = local_tree.subtree_cv(PARALLEL_LEVEL, i as u64, &buf[..want]);
+                slot[0].write(local_tree.subtree_cv(PARALLEL_LEVEL, i as u64, &buf[..want]));
             }
         }
     };
@@ -762,17 +762,22 @@ pub(crate) fn hash_large_file_parallel(mode: blake3::Mode<'_>, file: &File, len:
     }
 
     let mut last_cv = last.into_inner().expect("last piece was hashed");
-    cvs.truncate(pieces - 1);
-    while cvs.len() > 1 {
-        let pairs = cvs.len() / 2;
-        next.truncate(pairs);
-        tree.parent_cvs(&cvs[..2 * pairs], &mut next[..pairs]);
-        if cvs.len() % 2 == 1 {
-            last_cv = tree.last_parent_cv(&cvs[2 * pairs], &last_cv);
+    let mut n = pieces - 1;
+    while n > 1 {
+        let pairs = n / 2;
+        // Sound: `cvs[..n]` is initialized (each worker initialized its piece,
+        // and each prior iteration initialized `pairs` entries in `next` then swapped).
+        let src = unsafe { core::slice::from_raw_parts(cvs.as_ptr().cast::<Cv>(), n) };
+        tree.parent_cvs(&src[..2 * pairs], &mut next[..pairs]);
+        if n % 2 == 1 {
+            last_cv = tree.last_parent_cv(&src[2 * pairs], &last_cv);
         }
         core::mem::swap(&mut cvs, &mut next);
+        n = pairs;
     }
-    Ok(tree.root_hash(&cvs[0], &last_cv, len))
+    // Sound: `n == 1`, so `cvs[0]` is initialized.
+    let first = unsafe { cvs[0].assume_init_ref() };
+    Ok(tree.root_hash(first, &last_cv, len))
 }
 
 #[cfg(test)]
@@ -789,7 +794,8 @@ mod tests {
             let p = dir.path().join(format!("f_{size}.bin"));
             let data: Vec<u8> = (0..size).map(|i| u8::try_from((i * 131 + i / 997) & 0xff).unwrap()).collect();
             fs::write(&p, &data).unwrap();
-            for mode in [blake3::Mode::Plain, blake3::Mode::Keyed(&key), blake3::Mode::DeriveKey("win-io test")] {
+            let ck = blake3::ContextKey::new("win-io test");
+            for mode in [blake3::Mode::Plain, blake3::Mode::Keyed(&key), blake3::Mode::DeriveKey(&ck)] {
                 let expected = blake3::convenience::hash_with(mode, &data);
                 let f = open_win_read(&p).unwrap();
                 let got_1 = hash_large_file_parallel(mode, &f, size as u64, 1).ok().expect("1t hash");

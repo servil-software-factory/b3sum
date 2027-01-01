@@ -23,6 +23,7 @@
 //! 14, 2026). The cache does not hold such a file afterwards.
 
 use blake3::throughput::{Cv, LastCv, TreeHasher, level_of};
+use core::mem::MaybeUninit;
 use std::path::Path;
 
 #[cfg(target_os = "linux")]
@@ -45,7 +46,7 @@ const GROUPS_A_THREAD: usize = 256;
 /// tree's chaining values, and for a piece read directly.
 pub(crate) struct Rooms {
     pub(crate) bytes: Vec<u8>,
-    pub(crate) cvs: Vec<Cv>,
+    pub(crate) cvs: Vec<MaybeUninit<Cv>>,
     /// Made by the first direct read: most runs have none.
     #[cfg(target_os = "linux")]
     pub(crate) piece: Option<Piece>,
@@ -66,7 +67,7 @@ impl Rooms {
 /// is the caller's room for the tree's chaining values, kept from file to
 /// file. Fails with `OutOfMemory` instead of aborting if the CV or node buffer
 /// cannot be reserved.
-pub(crate) fn outboard(mode: blake3::Mode, data: &[u8], threads: usize, cvs: &mut Vec<Cv>, out: &mut Vec<u8>) -> std::io::Result<blake3::Hash> {
+pub(crate) fn outboard(mode: blake3::Mode, data: &[u8], threads: usize, cvs: &mut Vec<MaybeUninit<Cv>>, out: &mut Vec<u8>) -> std::io::Result<blake3::Hash> {
     if data.len() <= GROUP {
         return Ok(blake3::convenience::hash_with(mode, data));
     }
@@ -89,7 +90,7 @@ struct Layer {
 /// root hash. `cvs` must already have length `2 * (whole_groups + 1)`, and
 /// `out` must already have capacity for `64 * whole_groups` bytes (fallibly
 /// reserved by streaming callers so this performs no heap allocation).
-fn finish_tree(tree: &TreeHasher, len: u64, whole_groups: usize, last: LastCv, cvs: &mut [Cv], out: &mut Vec<u8>) -> blake3::Hash {
+fn finish_tree(tree: &TreeHasher, len: u64, whole_groups: usize, last: LastCv, cvs: &mut [MaybeUninit<Cv>], out: &mut Vec<u8>) -> blake3::Hash {
     // A binary tree over `whole_groups` (which fits in `usize`) has at most
     // `usize::BITS` (<= 64) layers, so fixed stack storage avoids any fallible
     // heap allocation during finalization.
@@ -100,7 +101,10 @@ fn finish_tree(tree: &TreeHasher, len: u64, whole_groups: usize, last: LastCv, c
         if whole == 1 {
             break;
         }
-        let (children, parents) = cvs[at..].split_at_mut(whole);
+        let (children_uninit, parents) = cvs[at..].split_at_mut(whole);
+        // Sound: caller initialized `cvs[..whole_groups]` for layer 0, and each
+        // previous iteration's `tree.parent_cvs` initialized `cvs[at..at + whole]`.
+        let children = unsafe { core::slice::from_raw_parts(children_uninit.as_ptr().cast::<Cv>(), whole) };
         let pairs = whole / 2;
         tree.parent_cvs(&children[..2 * pairs], &mut parents[..pairs]);
         // An odd whole one out is the last subtree's left sibling; with
@@ -110,8 +114,11 @@ fn finish_tree(tree: &TreeHasher, len: u64, whole_groups: usize, last: LastCv, c
         depth += 1;
     }
     let top = layers[depth - 1];
-    node(cvs, &layers[..depth], depth, 0, out);
-    tree.root_hash(&cvs[top.at], &top.last, len)
+    // Sound: every layer slice `layers[k].at .. layers[k].at + layers[k].whole`
+    // has been initialized above (`top.at + 1` elements in total).
+    let init_cvs = unsafe { core::slice::from_raw_parts(cvs.as_ptr().cast::<Cv>(), top.at + 1) };
+    node(init_cvs, &layers[..depth], depth, 0, out);
+    tree.root_hash(&init_cvs[top.at], &top.last, len)
 }
 
 /// The hash and outboard of a message of `len` bytes, more than a group.
@@ -121,10 +128,10 @@ fn finish_tree(tree: &TreeHasher, len: u64, whole_groups: usize, last: LastCv, c
 fn build<E>(
     mode: blake3::Mode,
     len: usize,
-    cvs: &mut Vec<Cv>,
+    cvs: &mut Vec<MaybeUninit<Cv>>,
     out: &mut Vec<u8>,
     mut oom: impl FnMut() -> E,
-    fill: impl FnOnce(&TreeHasher, &mut [Cv]) -> Result<LastCv, E>,
+    fill: impl FnOnce(&TreeHasher, &mut [MaybeUninit<Cv>]) -> Result<LastCv, E>,
 ) -> Result<blake3::Hash, E> {
     assert!(len > GROUP);
     let tree = TreeHasher::new(mode);
@@ -132,12 +139,11 @@ fn build<E>(
     // Every layer's whole values, one layer after another: the groups',
     // then each layer of parents, down to the root's left child. Each
     // layer holds half the one below, so under two values a group in all.
-    // Every slot starts unset, so one that no call fills is refused.
     let target_cvs = groups.checked_mul(2).ok_or_else(&mut oom)?;
     let out_bytes = (groups - 1).checked_mul(64).ok_or_else(&mut oom)?;
     cvs.clear();
     cvs.try_reserve_exact(target_cvs).map_err(|_| oom())?;
-    cvs.resize(target_cvs, Cv::unset());
+    cvs.resize_with(target_cvs, MaybeUninit::uninit);
     let last = fill(&tree, &mut cvs[..groups])?;
     out.try_reserve(out_bytes).map_err(|_| oom())?;
     Ok(finish_tree(&tree, len as u64, groups - 1, last, cvs, out))
@@ -150,7 +156,12 @@ fn build<E>(
 /// `min_packet_read_len()` so Linux `pipe2(O_DIRECT)` packet-mode pipes never
 /// truncate a packet, and using non-allocating `ErrorKind::OutOfMemory` on
 /// fallible `try_reserve` failure.
-pub(crate) fn outboard_from_reader(mode: blake3::Mode, reader: &mut impl std::io::Read, cvs: &mut Vec<Cv>, out: &mut Vec<u8>) -> std::io::Result<blake3::Hash> {
+pub(crate) fn outboard_from_reader(
+    mode: blake3::Mode,
+    reader: &mut impl std::io::Read,
+    cvs: &mut Vec<MaybeUninit<Cv>>,
+    out: &mut Vec<u8>,
+) -> std::io::Result<blake3::Hash> {
     let oom = || std::io::Error::from(std::io::ErrorKind::OutOfMemory);
     let chunk_cap = crate::min_packet_read_len().max(64 * 1024);
     let mut read_buf = Vec::new();
@@ -176,7 +187,7 @@ pub(crate) fn outboard_from_reader(mode: blake3::Mode, reader: &mut impl std::io
             if pending_len == GROUP {
                 // More bytes follow, so `pending` is strictly a non-final group.
                 cvs.try_reserve(1).map_err(|_| oom())?;
-                cvs.push(tree.subtree_cv(LEVEL, group_idx, &pending));
+                cvs.push(MaybeUninit::new(tree.subtree_cv(LEVEL, group_idx, &pending)));
                 group_idx += 1;
                 pending_len = 0;
             }
@@ -195,7 +206,7 @@ pub(crate) fn outboard_from_reader(mode: blake3::Mode, reader: &mut impl std::io
     let whole_groups = cvs.len();
     let target_cvs = whole_groups.checked_add(1).and_then(|g| g.checked_mul(2)).ok_or_else(oom)?;
     cvs.try_reserve(target_cvs - whole_groups).map_err(|_| oom())?;
-    cvs.resize(target_cvs, Cv::unset());
+    cvs.resize_with(target_cvs, MaybeUninit::uninit);
     let out_bytes = whole_groups.checked_mul(64).ok_or_else(oom)?;
     out.try_reserve(out_bytes).map_err(|_| oom())?;
     Ok(finish_tree(&tree, total_len, whole_groups, last, cvs, out))
@@ -213,7 +224,7 @@ pub(crate) fn outboard_direct(
     len: u64,
     threads: usize,
     mine: &mut Option<Piece>,
-    cvs: &mut Vec<Cv>,
+    cvs: &mut Vec<MaybeUninit<Cv>>,
     out: &mut Vec<u8>,
 ) -> Result<blake3::Hash, crate::direct::Failure> {
     if !crate::direct::is_for(file, len) {
@@ -233,7 +244,7 @@ fn direct(
     len: usize,
     threads: usize,
     mine: &mut Piece,
-    cvs: &mut Vec<Cv>,
+    cvs: &mut Vec<MaybeUninit<Cv>>,
     out: &mut Vec<u8>,
 ) -> Result<blake3::Hash, crate::direct::Failure> {
     // `build` only mutates `out` after `fill(...)?` succeeds, so on `Err` `out` is untouched.
@@ -255,7 +266,7 @@ fn direct(
                     if group + 1 == groups {
                         last.set(tree.last_cv((group << LEVEL) as u64, bytes)).expect("one thread reads the last group");
                     } else {
-                        *cv = tree.subtree_cv(LEVEL, group as u64, bytes);
+                        cv.write(tree.subtree_cv(LEVEL, group as u64, bytes));
                     }
                 }
             })?;
@@ -267,16 +278,16 @@ fn direct(
 /// Each whole group's chaining value into its slot of `cvs` (a slot a
 /// group; the last group's is left), the groups shared out among the
 /// threads; and the last group's, returned.
-fn group_cvs(tree: &TreeHasher, data: &[u8], threads: usize, cvs: &mut [Cv]) -> LastCv {
+fn group_cvs(tree: &TreeHasher, data: &[u8], threads: usize, cvs: &mut [MaybeUninit<Cv>]) -> LastCv {
     let whole = cvs.len() - 1;
     let threads = threads.min(cvs.len() / GROUPS_A_THREAD).max(1);
     let a_thread = cvs.len().div_ceil(threads);
     // Many of these run at once, one a core: each on its own core's kernels.
     let tree = tree.clone().on_this_core();
-    let hash = |first: usize, cvs: &mut [Cv]| {
+    let hash = |first: usize, cvs: &mut [MaybeUninit<Cv>]| {
         for (i, cv) in cvs.iter_mut().enumerate() {
             let group = first + i;
-            *cv = tree.subtree_cv(LEVEL, group as u64, &data[group * GROUP..(group + 1) * GROUP]);
+            cv.write(tree.subtree_cv(LEVEL, group as u64, &data[group * GROUP..(group + 1) * GROUP]));
         }
     };
     if threads == 1 {
@@ -325,9 +336,20 @@ fn node(cvs: &[Cv], layers: &[Layer], layer: usize, index: usize, out: &mut Vec<
     node(cvs, layers, layer - 1, 2 * index + 1, out);
 }
 
+/// Lowercase 64-character hex encoding of a 32-byte BLAKE3 hash.
+fn hash_hex(hash: &blake3::Hash) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 64];
+    for (i, &b) in hash.as_bytes().iter().enumerate() {
+        out[2 * i] = HEX[(b >> 4) as usize];
+        out[2 * i + 1] = HEX[(b & 0xf) as usize];
+    }
+    String::from_utf8(out.to_vec()).expect("ASCII hex")
+}
+
 /// Where `hash`'s outboard goes in `dir`.
 pub(crate) fn path_in(dir: &Path, hash: &blake3::Hash) -> std::path::PathBuf {
-    dir.join(format!("{}.obao4", hash.to_hex()))
+    dir.join(format!("{}.obao4", hash_hex(hash)))
 }
 
 /// Write `hash`'s outboard, `nodes`, to its place in `dir`: whole, into a
@@ -345,7 +367,7 @@ pub(crate) fn write_in(dir: &Path, hash: &blake3::Hash, nodes: &[u8]) -> std::io
     // stopped run left under it is not opened: the next name is tried.
     let (new, mut file) = loop {
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let new = dir.join(format!(".{}.obao4.{}.{n}.new", hash.to_hex(), std::process::id()));
+        let new = dir.join(format!(".{}.obao4.{}.{n}.new", hash_hex(hash), std::process::id()));
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&new) {
             Ok(file) => break (new, file),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -755,7 +777,8 @@ pub(crate) mod test {
             }
         }
         let key = [0x42u8; blake3::KEY_LEN];
-        let modes = [blake3::Mode::Plain, blake3::Mode::Keyed(&key), blake3::Mode::DeriveKey("b3sum streaming outboard test")];
+        let ck = blake3::ContextKey::new("b3sum streaming outboard test");
+        let modes = [blake3::Mode::Plain, blake3::Mode::Keyed(&key), blake3::Mode::DeriveKey(&ck)];
         let lens = [0, 1, 1023, 1024, 1025, GROUP - 1, GROUP, GROUP + 1, 2 * GROUP - 1, 2 * GROUP, 2 * GROUP + 1, 3 * GROUP, 4 * GROUP + 37, 100_000];
         let mut cvs_mem = Vec::new();
         let mut cvs_stream = Vec::new();

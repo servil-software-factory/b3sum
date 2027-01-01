@@ -899,7 +899,7 @@ impl Read for PreadReader<'_> {
 /// via positioned `pread` (or sequentially if `sequential` is true), keeping
 /// memory bounded regardless of reported size.
 pub(crate) fn finish_hash_streaming_from_prefix(mode: blake3::Mode<'_>, prefix: &[u8], file: &mut File, sequential: bool) -> io::Result<HashRead> {
-    let mut hasher = blake3::convenience::Hasher::new(mode, None);
+    let mut hasher = blake3::convenience::Hasher::new(mode);
     crate::update(&mut hasher, prefix);
     let extra = if sequential {
         crate::update_from_counted(&mut hasher, file)?

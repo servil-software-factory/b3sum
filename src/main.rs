@@ -168,12 +168,12 @@ impl Args {
                 blake3::Mode::Keyed(key)
             }
             KeyMode::DeriveKey(context) => {
-                let ctx: &'static str = Box::leak(context.into_boxed_str());
-                blake3::Mode::DeriveKey(ctx)
+                let ck: &'static blake3::ContextKey = Box::leak(Box::new(blake3::ContextKey::new(&context)));
+                blake3::Mode::DeriveKey(ck)
             }
             KeyMode::Plain => blake3::Mode::Plain,
         };
-        let base_hasher = blake3::convenience::Hasher::new(mode, None);
+        let base_hasher = blake3::convenience::Hasher::new(mode);
         Ok(Self { file_args, command: parsed.command, num_threads: parsed.num_threads, no_mmap: parsed.no_mmap, mode, base_hasher })
     }
 
@@ -185,7 +185,7 @@ impl Args {
             num_threads: None,
             no_mmap: false,
             mode: blake3::Mode::Plain,
-            base_hasher: blake3::convenience::Hasher::new(blake3::Mode::Plain, None),
+            base_hasher: blake3::convenience::Hasher::new(blake3::Mode::Plain),
         }
     }
 
@@ -276,9 +276,7 @@ impl Args {
 #[inline]
 pub(crate) fn hash_slice_32(mode: blake3::Mode<'_>, bytes: &[u8]) -> blake3::Hash {
     if use_pool_for(bytes.len()) {
-        let mut hasher = blake3::convenience::Hasher::new(mode, Some(bytes.len() as u64));
-        blake3::throughput::update_multithreaded(&mut hasher, bytes);
-        hasher.finalize()
+        blake3::throughput::hash_multithreaded(mode, bytes)
     } else {
         blake3::convenience::hash_with(mode, bytes)
     }

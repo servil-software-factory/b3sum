@@ -415,22 +415,30 @@ fn read_uring_1t<T>(opened: &std::fs::File, len: usize, outs: &mut [T], per: usi
     probe_eof(opened, len)
 }
 
-fn reduce_piece_cvs(tree: &TreeHasher, mut cvs: Vec<Cv>, mut last: LastCv, len: usize) -> Result<blake3::Hash, Failure> {
+fn reduce_piece_cvs(tree: &TreeHasher, mut cvs: Vec<core::mem::MaybeUninit<Cv>>, mut last: LastCv, len: usize) -> Result<blake3::Hash, Failure> {
+    let mut n = cvs.len();
     let mut next = Vec::new();
-    if next.try_reserve_exact(cvs.len() / 2).is_err() {
+    if next.try_reserve_exact(n / 2).is_err() {
         return Err(Failure::Unavailable);
     }
-    next.resize(cvs.len() / 2, Cv::unset());
-    while cvs.len() > 1 {
-        let pairs = cvs.len() / 2;
-        tree.parent_cvs(&cvs[..2 * pairs], &mut next[..pairs]);
-        if cvs.len() % 2 == 1 {
-            last = tree.last_parent_cv(&cvs[2 * pairs], &last);
+    next.resize_with(n / 2, core::mem::MaybeUninit::uninit);
+    while n > 1 {
+        let pairs = n / 2;
+        // Sound: `cvs[..n]` is initialized (caller initialized all `pieces - 1`
+        // slots, and each prior iteration initialized `pairs` slots).
+        let src = unsafe { core::slice::from_raw_parts(cvs.as_ptr().cast::<Cv>(), n) };
+        let written = tree.parent_cvs(&src[..2 * pairs], &mut next[..pairs]);
+        if n % 2 == 1 {
+            last = tree.last_parent_cv(&src[2 * pairs], &last);
         }
-        cvs.truncate(pairs);
-        cvs.copy_from_slice(&next[..pairs]);
+        for (dst, &cv) in cvs[..pairs].iter_mut().zip(written.iter()) {
+            dst.write(cv);
+        }
+        n = pairs;
     }
-    Ok(tree.root_hash(&cvs[0], &last, len as u64))
+    // Sound: `n == 1`, so `cvs[0]` is initialized.
+    let first = unsafe { cvs[0].assume_init_ref() };
+    Ok(tree.root_hash(first, &last, len as u64))
 }
 
 /// L2-resident read stride for parallel buffered `--no-mmap` reads:
@@ -480,7 +488,7 @@ pub(crate) fn hash(mode: blake3::Mode, file: &std::fs::File, len: usize, threads
     if cvs.try_reserve_exact(pieces).is_err() {
         return Err(Failure::Unavailable);
     }
-    cvs.resize(pieces, Cv::unset());
+    cvs.resize_with(pieces, core::mem::MaybeUninit::uninit);
     let last = std::sync::OnceLock::new();
     {
         let tree = tree.clone().on_this_core();
@@ -488,7 +496,7 @@ pub(crate) fn hash(mode: blake3::Mode, file: &std::fs::File, len: usize, threads
             if i + 1 == pieces {
                 last.set(tree.last_cv((i << LEVEL) as u64, bytes)).expect("one thread reads the last piece");
             } else {
-                cv[0] = tree.subtree_cv(LEVEL, i as u64, bytes);
+                cv[0].write(tree.subtree_cv(LEVEL, i as u64, bytes));
             }
         })?;
     }
@@ -503,6 +511,7 @@ pub(crate) fn hash(mode: blake3::Mode, file: &std::fs::File, len: usize, threads
 /// hashing across cores for `--no-mmap` runs at ~`4 MiB` total worker buffer
 /// RSS while detecting truncation or growth as [`Failure::Changed`].
 pub(crate) fn hash_buffered(mode: blake3::Mode, file: &std::fs::File, len: usize, threads: usize) -> Result<blake3::Hash, Failure> {
+    use core::mem::MaybeUninit;
     use std::os::fd::AsRawFd;
     assert!(len > PIECE, "two pieces or more");
     #[cfg(test)]
@@ -514,12 +523,12 @@ pub(crate) fn hash_buffered(mode: blake3::Mode, file: &std::fs::File, len: usize
     if cvs.try_reserve_exact(pieces).is_err() {
         return Err(Failure::Unavailable);
     }
-    cvs.resize(pieces, Cv::unset());
+    cvs.resize_with(pieces, MaybeUninit::uninit);
     let last = std::sync::OnceLock::new();
     let threads = threads.min(pieces).max(1);
     let fd = file.as_raw_fd();
     struct Shared<'a> {
-        pieces: core::iter::Enumerate<core::slice::ChunksMut<'a, Cv>>,
+        pieces: core::iter::Enumerate<core::slice::ChunksMut<'a, MaybeUninit<Cv>>>,
         failure: Option<Failure>,
     }
     let shared = std::sync::Mutex::new(Shared { pieces: cvs.chunks_mut(1).enumerate(), failure: None });
@@ -533,7 +542,7 @@ pub(crate) fn hash_buffered(mode: blake3::Mode, file: &std::fs::File, len: usize
         let tree = tree.clone().on_this_core();
         let work = || {
             let mut buf = Box::<[u8]>::new_uninit_slice(BUFFERED_STRIDE);
-            let mut sub_cvs = [Cv::unset(); SUB_PER_PIECE];
+            let mut sub_cvs = [MaybeUninit::<Cv>::uninit(); SUB_PER_PIECE];
             loop {
                 let next_piece = {
                     let mut s = shared.lock().unwrap();
@@ -559,29 +568,35 @@ pub(crate) fn hash_buffered(mode: blake3::Mode, file: &std::fs::File, len: usize
                     if i + 1 == pieces && s + 1 == sub_count {
                         let mut last_cv = tree.last_cv(sub_index << SUB_LEVEL, bytes);
                         let mut n = s;
-                        let mut tmp = [Cv::unset(); SUB_PER_PIECE / 2];
+                        let mut tmp = [MaybeUninit::<Cv>::uninit(); SUB_PER_PIECE / 2];
                         while n > 0 {
                             let pairs = n / 2;
+                            // Sound: `sub_cvs[..n]` was initialized in iterations `0..s` (or prior `while` step).
+                            let src = unsafe { core::slice::from_raw_parts(sub_cvs.as_ptr().cast::<Cv>(), n) };
                             if n % 2 == 1 {
-                                last_cv = tree.last_parent_cv(&sub_cvs[2 * pairs], &last_cv);
+                                last_cv = tree.last_parent_cv(&src[2 * pairs], &last_cv);
                             }
                             if pairs > 0 {
-                                tree.parent_cvs(&sub_cvs[..2 * pairs], &mut tmp[..pairs]);
-                                sub_cvs[..pairs].copy_from_slice(&tmp[..pairs]);
+                                let written = tree.parent_cvs(&src[..2 * pairs], &mut tmp[..pairs]);
+                                for (dst, &cv) in sub_cvs[..pairs].iter_mut().zip(written.iter()) {
+                                    dst.write(cv);
+                                }
                             }
                             n = pairs;
                         }
                         last.set(last_cv).expect("one thread reads the last piece");
                     } else {
-                        sub_cvs[s] = tree.subtree_cv(SUB_LEVEL, sub_index, bytes);
+                        sub_cvs[s].write(tree.subtree_cv(SUB_LEVEL, sub_index, bytes));
                     }
                 }
                 if i + 1 < pieces {
-                    let mut l1 = [Cv::unset(); 4];
-                    let mut l2 = [Cv::unset(); 2];
-                    tree.parent_cvs(&sub_cvs, &mut l1);
-                    tree.parent_cvs(&l1, &mut l2);
-                    tree.parent_cvs(&l2, cv_slot);
+                    // Sound: non-final pieces have `sub_count == SUB_PER_PIECE`, so all 8 `sub_cvs` slots were written.
+                    let all = unsafe { core::slice::from_raw_parts(sub_cvs.as_ptr().cast::<Cv>(), SUB_PER_PIECE) };
+                    let mut l1 = [MaybeUninit::<Cv>::uninit(); 4];
+                    let mut l2 = [MaybeUninit::<Cv>::uninit(); 2];
+                    let l1 = tree.parent_cvs(all, &mut l1);
+                    let l2 = tree.parent_cvs(l1, &mut l2);
+                    tree.parent_cvs(l2, cv_slot);
                 }
             }
         };
@@ -618,13 +633,13 @@ pub(crate) fn hash_uring_1t(mode: blake3::Mode, file: &std::fs::File, len: usize
     if cvs.try_reserve_exact(pieces).is_err() {
         return Err(Failure::Unavailable);
     }
-    cvs.resize(pieces, Cv::unset());
+    cvs.resize_with(pieces, core::mem::MaybeUninit::uninit);
     let mut last: Option<LastCv> = None;
     read_uring_1t(file, len, &mut cvs, 1, |i, bytes, cv| {
         if i + 1 == pieces {
             assert!(last.replace(tree.last_cv((i << LEVEL) as u64, bytes)).is_none(), "last piece hashed once");
         } else {
-            cv[0] = tree.subtree_cv(LEVEL, i as u64, bytes);
+            cv[0].write(tree.subtree_cv(LEVEL, i as u64, bytes));
         }
     })?;
     #[cfg(test)]

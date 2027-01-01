@@ -6,36 +6,33 @@ version = 4
 name = "b3sums"
 version = "0.17.0+dev"
 dependencies = [
- "blake3-servil",
+ "blake3-servil-multithreaded",
  "libc",
 ]
 
 [[package]]
-name = "blake3-servil"
-version = "0.21.0+b3-bcd9g9mgqs46jd7a562vmtgwztdn6hf5tzf1qprmzmjv2bm2y6ph"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba138e99d2abbfb814346adb02fc5fc41dce703358551684118514b2f88bca86"
-dependencies = [
- "blake3-servil-core",
-]
-
-[[package]]
 name = "blake3-servil-core"
-version = "0.21.0+b3-bcd9g9mgqs46jd7a562vmtgwztdn6hf5tzf1qprmzmjv2bm2y6ph"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b7173f591124b0ee96a21fb6375b0ed80b3dddab4274fb6a815f429bbdaa07c9"
+version = "0.22.0+b3-q2bd11v2ntxrtrweh29s31za4xnev0qrf2d1xs8b9994az3pb38h"
+source = "git+https://github.com/servil-software-factory/BLAKE3?rev=eff873495e53e36f188c1ab865780e61b3abeaeb#eff873495e53e36f188c1ab865780e61b3abeaeb"
 dependencies = [
  "blake3-servil-version",
 ]
 
 [[package]]
+name = "blake3-servil-multithreaded"
+version = "0.22.0+b3-q2bd11v2ntxrtrweh29s31za4xnev0qrf2d1xs8b9994az3pb38h"
+source = "git+https://github.com/servil-software-factory/BLAKE3?rev=eff873495e53e36f188c1ab865780e61b3abeaeb#eff873495e53e36f188c1ab865780e61b3abeaeb"
+dependencies = [
+ "blake3-servil-core",
+]
+
+[[package]]
 name = "blake3-servil-version"
-version = "0.21.0+b3-bcd9g9mgqs46jd7a562vmtgwztdn6hf5tzf1qprmzmjv2bm2y6ph"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb05a352a9cf0b5d22e9b0ab8ec3ceffa74c79e789070dff543f46cf61cd4eb0"
+version = "0.22.0+b3-q2bd11v2ntxrtrweh29s31za4xnev0qrf2d1xs8b9994az3pb38h"
+source = "git+https://github.com/servil-software-factory/BLAKE3?rev=eff873495e53e36f188c1ab865780e61b3abeaeb#eff873495e53e36f188c1ab865780e61b3abeaeb"
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"

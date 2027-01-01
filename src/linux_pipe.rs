@@ -1411,8 +1411,9 @@ mod test {
             let rf = std::fs::File::open(&p).unwrap();
             unsafe { libc::posix_fadvise(rf.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
 
+            let ck = blake3::ContextKey::new("b3sum-uring-room-test");
             let mut pipe = blake3::throughput::Pipeline::<usize, ()>::new(
-                blake3::Mode::DeriveKey("b3sum-uring-room-test"),
+                blake3::Mode::DeriveKey(&ck),
                 blake3::throughput::Limits { messages: 2, rooms: super::LARGE_WINDOW },
             );
             let mut m = blake3::throughput::block_on(pipe.message(0, Some(len as u64)));
@@ -1424,7 +1425,7 @@ mod test {
                 }
                 blake3::throughput::block_on(pipe.ready());
             };
-            let mut want_h = blake3::convenience::Hasher::new(blake3::Mode::DeriveKey("b3sum-uring-room-test"), None);
+            let mut want_h = blake3::convenience::Hasher::new(blake3::Mode::DeriveKey(&ck));
             want_h.update(&data);
             assert_eq!(got, want_h.finalize(), "room stream len={len}");
         }
@@ -1848,7 +1849,7 @@ mod test {
         let below_32m: usize = at_32m - 1;
         let make = |seed: u8, len: usize| -> Vec<u8> {
             let mut out = vec![0u8; len];
-            blake3::convenience::Hasher::new(blake3::Mode::Plain, None).update(&[seed]).finalize_xof().fill(&mut out);
+            blake3::convenience::Hasher::new(blake3::Mode::Plain).update(&[seed]).finalize_xof().fill(&mut out);
             out
         };
         let a = make(1, at_32m);
@@ -1887,8 +1888,8 @@ mod test {
         let at_32m: usize = 32 * 1024 * 1024;
         let mut a = vec![0u8; at_32m];
         let mut b = vec![0u8; at_32m + 17];
-        blake3::convenience::Hasher::new(blake3::Mode::Plain, None).update(b"f1").finalize_xof().fill(&mut a);
-        blake3::convenience::Hasher::new(blake3::Mode::Plain, None).update(b"f2").finalize_xof().fill(&mut b);
+        blake3::convenience::Hasher::new(blake3::Mode::Plain).update(b"f1").finalize_xof().fill(&mut a);
+        blake3::convenience::Hasher::new(blake3::Mode::Plain).update(b"f2").finalize_xof().fill(&mut b);
         let paths = vec![dir.path().join("f-a"), dir.path().join("f-b")];
         std::fs::write(&paths[0], &a).unwrap();
         std::fs::write(&paths[1], &b).unwrap();
@@ -1918,8 +1919,8 @@ mod test {
         let at_32m: usize = 32 * 1024 * 1024;
         let mut a = vec![0u8; at_32m];
         let mut b = vec![0u8; at_32m + 17];
-        blake3::convenience::Hasher::new(blake3::Mode::Plain, None).update(b"p1").finalize_xof().fill(&mut a);
-        blake3::convenience::Hasher::new(blake3::Mode::Plain, None).update(b"p2").finalize_xof().fill(&mut b);
+        blake3::convenience::Hasher::new(blake3::Mode::Plain).update(b"p1").finalize_xof().fill(&mut a);
+        blake3::convenience::Hasher::new(blake3::Mode::Plain).update(b"p2").finalize_xof().fill(&mut b);
         let paths = vec![dir.path().join("p-a"), dir.path().join("p-b")];
         std::fs::write(&paths[0], &a).unwrap();
         std::fs::write(&paths[1], &b).unwrap();
