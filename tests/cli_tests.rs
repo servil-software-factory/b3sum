@@ -22,6 +22,15 @@ fn hex_encode(bytes: impl AsRef<[u8]>) -> String {
     out
 }
 
+trait HashHex {
+    fn to_hex(&self) -> String;
+}
+impl HashHex for blake3::Hash {
+    fn to_hex(&self) -> String {
+        hex_encode(*self.as_bytes())
+    }
+}
+
 #[derive(Clone)]
 struct Cmd {
     program: OsString,
@@ -377,7 +386,7 @@ fn test_missing_files() {
 fn test_hash_length_and_seek() {
     blake3::initialize();
     let mut expected = [0; 100];
-    let mut hasher = blake3::convenience::Hasher::new(blake3::Mode::Plain, None);
+    let mut hasher = blake3::convenience::Hasher::new(blake3::Mode::Plain);
     hasher.update(b"foo");
     hasher.finalize_xof().fill(&mut expected);
     let output = cmd!(b3sum_exe(), "--raw", "--length=100").stdin_bytes("foo").stdout_capture().run().unwrap().stdout;
@@ -423,7 +432,7 @@ fn test_derive_key() {
     let f = tempfile::NamedTempFile::new().unwrap();
     f.as_file().write_all(b"key material").unwrap();
     f.as_file().flush().unwrap();
-    let expected = hex_encode(*blake3::convenience::hash_with(blake3::Mode::DeriveKey(context), b"key material").as_bytes());
+    let expected = hex_encode(*blake3::convenience::hash_with(blake3::Mode::DeriveKey(&blake3::ContextKey::new(context)), b"key material").as_bytes());
     let output = cmd!(b3sum_exe(), "--derive-key", context, "--no-names", f.path()).read().unwrap();
     assert_eq!(&*expected, &*output);
 }
@@ -823,7 +832,7 @@ fn test_linux_cold_evicted_mixed_batch_and_single_large() {
         wf.write_all(&data).unwrap();
         wf.sync_all().unwrap();
         expected_plain.push(format!("{}  {}", blake3::convenience::hash(&data).to_hex(), path.to_string_lossy()));
-        let mut dk = blake3::convenience::Hasher::new(blake3::Mode::DeriveKey("cli-cold-ctx"), None);
+        let mut dk = blake3::convenience::Hasher::new(blake3::Mode::DeriveKey(&blake3::ContextKey::new("cli-cold-ctx")));
         dk.update(&data);
         expected_dk.push(format!("{}  {}", dk.finalize().to_hex(), path.to_string_lossy()));
         files.push(path);
@@ -1126,7 +1135,7 @@ fn test_stdin_named_twice_is_read_once_in_order() {
     blake3::initialize();
     let data: Vec<u8> = (0..12_048_000usize).map(|i| (i.wrapping_mul(97) ^ (i >> 11)) as u8).collect();
     let xof = |input: &[u8], seek: u64| {
-        let mut hasher = blake3::convenience::Hasher::new(blake3::Mode::Plain, None);
+        let mut hasher = blake3::convenience::Hasher::new(blake3::Mode::Plain);
         hasher.update(input);
         let mut reader = hasher.finalize_xof();
         reader.set_position(seek);
@@ -1252,7 +1261,7 @@ fn test_a_tagged_line_of_a_name_with_two_spaces_checks() {
 fn test_the_outputs_last_byte_and_none_past_it() {
     blake3::initialize();
     let last = u64::MAX - 1;
-    let mut reader = blake3::convenience::Hasher::new(blake3::Mode::Plain, None);
+    let mut reader = blake3::convenience::Hasher::new(blake3::Mode::Plain);
     reader.update(b"foo");
     let mut reader = reader.finalize_xof();
     reader.set_position(last);
@@ -1365,7 +1374,7 @@ fn test_relative_dev_stdin_alias_and_checkfile_order() {
     blake3::initialize();
     let payload: Vec<u8> = (0..128 * 1024usize).map(|i| (i.wrapping_mul(13) ^ (i >> 5)) as u8).collect();
     let xof33 = |input: &[u8]| {
-        let mut h = blake3::convenience::Hasher::new(blake3::Mode::Plain, None);
+        let mut h = blake3::convenience::Hasher::new(blake3::Mode::Plain);
         h.update(input);
         let mut out = [0u8; 33];
         h.finalize_xof().fill(&mut out);
@@ -1802,8 +1811,8 @@ fn test_terminal_stdout_flushes_before_opening_blocked_fifo() {
     let h2 = blake3::convenience::hash(second_bytes).to_hex().to_string();
     let mut xof1 = [0u8; 64];
     let mut xof2 = [0u8; 64];
-    blake3::convenience::Hasher::new(blake3::Mode::Plain, None).update(first_bytes).finalize_xof().fill(&mut xof1);
-    blake3::convenience::Hasher::new(blake3::Mode::Plain, None).update(second_bytes).finalize_xof().fill(&mut xof2);
+    blake3::convenience::Hasher::new(blake3::Mode::Plain).update(first_bytes).finalize_xof().fill(&mut xof1);
+    blake3::convenience::Hasher::new(blake3::Mode::Plain).update(second_bytes).finalize_xof().fill(&mut xof2);
     let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
     let x1 = hex(&xof1);
     let x2 = hex(&xof2);

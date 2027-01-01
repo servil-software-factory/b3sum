@@ -457,11 +457,11 @@ fn record_oriented_sockets_and_packet_pipes_are_rejected() {
             });
             let mut hasher = {
                 blake3::initialize();
-                blake3::convenience::Hasher::new(blake3::Mode::Plain, None)
+                blake3::convenience::Hasher::new(blake3::Mode::Plain)
             };
             crate::update_from(&mut hasher, r).unwrap();
             writer.join().unwrap();
-            let mut expected = blake3::convenience::Hasher::new(blake3::Mode::Plain, None);
+            let mut expected = blake3::convenience::Hasher::new(blake3::Mode::Plain);
             expected.update(&[0x5Au8]);
             expected.update(&vec![0xA5u8; 1024 * 4096]);
             assert_eq!(hasher.finalize(), expected.finalize(), "fill() must preserve full 4 KiB packets across piece boundaries");
@@ -1104,7 +1104,7 @@ fn single_named_file_uses_one_fstat_call() {
 fn streaming_small_input_does_not_allocate_second_buffer() {
     blake3::initialize();
     let second_allocated = std::thread::spawn(|| {
-        let mut hasher = blake3::convenience::Hasher::new(blake3::Mode::Plain, None);
+        let mut hasher = blake3::convenience::Hasher::new(blake3::Mode::Plain);
         let data = vec![0xABu8; 4096];
         let n = crate::update_from_counted(&mut hasher, std::io::Cursor::new(&data)).unwrap();
         assert_eq!(n, 4096);
